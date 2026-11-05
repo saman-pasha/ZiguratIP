@@ -1690,6 +1690,32 @@ read back the same by either engine. `consumer_test`, `contention_test`,
 the carry-over, ageing, defer, log and tail checks are green, and all 111
 Parsi objects in `home/ld` resolve against the new `libMVCCS.so`.
 
+## A row's chain is read inside its page's slice (1.0.2)
+
+`pointer_at`'s 64-byte block (above) read on past the row's run, and at the
+end of the hexmap it read past what had been written. That was safe only
+while a reader's length was never longer than the file, and it can be. A
+read-only `mapbuf` learns the file's length by `fstat` when a read reaches
+past the length it knew (`refresh`). A writer's extending write grows the
+file a megabyte ahead (`grow`), and its next sync cuts the file back to
+what it wrote (`shrink`). A length learnt between the two outlives the cut,
+and a block near the end then touches a mapped page past the end of the
+file: **SIGBUS**. macOS reports it as `FS pagein error: 22 Invalid argument`.
+The server died so on GitHub's Apple silicon runner in two of cocolog's CI
+runs, in a client's `COCOLOG::MACHINE_LOAD` under `log_cursor`, `log_emit`
+and `pointer_at`; the fault address was the first byte of a page. The same
+cut on Linux, a reader that opened during a writer's chunk of growth and a
+64-byte read across the writer's sync, is a `Bus error` too.
+
+**No block runs past the end of its page's hexmap slice now**: the block is
+`min(64, hbpp - at % hbpp)` bytes. A record fits its page, so its run ends
+inside the slice and no row needs a second read; `allocate_page` writes a
+slice whole when it makes the page, so a block inside one never leaves the
+file. The bytes are decided in the same order, and every answer and throw is
+what it was. (The writer's growth and the reader's length are as they were;
+`cursor_page_hexmap` already read a whole slice, and the other reads are a
+row's own bytes.)
+
 ## Hard debugging, without changing a line
 
 Cicili ships four logging macros — `info!`, `warn!`, `debug!`, `syslog!` —

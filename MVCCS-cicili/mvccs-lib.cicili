@@ -1416,31 +1416,51 @@
   ;; the same bytes, decided in the same order: the answer and every throw
   ;; are what they were, and a block read past the hexmap's end clears the
   ;; stream before it answers, as a byte read that failed did.
+  ;;
+  ;; AND NO BLOCK RUNS PAST THE END OF ITS PAGE'S HEXMAP SLICE (1.0.2). A
+  ;; record fits its page, so its run ends inside the slice, and stopping
+  ;; there costs no record a second read. A block that ran on read bytes no
+  ;; record of this read owns -- past the hexmap's written end, when the
+  ;; page is the last one -- and a reader's length can be longer than the
+  ;; file. A read-only stream learns the length by fstat (StreamIO's
+  ;; mapbuf::refresh). A writer's extending write grows the file a megabyte
+  ;; ahead, and its next sync cuts the file back, so a length learnt in
+  ;; between outlives the cut. The block then touched a mapped page past
+  ;; the end of the file: SIGBUS, which macOS reports as "FS pagein error:
+  ;; 22 Invalid argument". The server died that way on GitHub's Apple
+  ;; silicon runner in cocolog's CI runs 64 and 65, in COCOLOG::MACHINE_LOAD
+  ;; under log_cursor, and a 64-byte read across such a cut does the same on
+  ;; Linux. allocate_page writes a slice whole, so a block inside one never
+  ;; leaves the file.
   (func pointer_at ((Memory * m) (const uint8_t * key) (int64_t address)) (out Pointer)
     (let ((uint8_t blk [64])
           (int64_t size . 0)
+          (int64_t at . #'(addr_hexmap_data address))
           (binarystream * hio . #'(hex_in m)))
-      ((-> hio seekg) (addr_hexmap_data address) std::ios::beg)
+      ((-> hio seekg) at std::ios::beg)
       (while #t
-        ((-> hio read) (cast (char *) blk) 64)
-        (let ((int64_t got . #'(cast int64_t ((-> hio gcount))))
-              (bool partial . #'(not ((-> hio good)))))
-          (if partial ((-> hio clear)))
-          (for ((int64_t i . 0)) (< i got) ((++ i))
-            (let ((uint8_t hex_byte . #'(nth i blk)))
-              ;; Every chunk of a record is a DATA chunk: the high bit is set
-              ;; on all of them, standalone or not. A byte without it is free
-              ;; space, which is where a torn chain link points -- walked
-              ;; naively that is the hexmap read one free byte at a time to
-              ;; its end, and the C++ twin measured exactly that as a vacuum
-              ;; spinning forever.
-              (if (!= (bitand hex_byte 128) 128)
-                  (throw* (MemoryException "the chunk is not an allocated record -- a torn link")))
-              (if (== (bitand hex_byte 64) 64)
-                  (return (pointer_make key address (+ size (size_remainder hex_byte)))))
-              (set size (+ size CHUNK_SIZE))))
-          (if partial
-              (throw* (MemoryException "hexmap ends inside the chunk")))))
+        (let ((int64_t want . #'(- (-> m hbpp) (% at (-> m hbpp)))))
+          (if (> want 64) (set want 64))
+          ((-> hio read) (cast (char *) blk) want)
+          (let ((int64_t got . #'(cast int64_t ((-> hio gcount))))
+                (bool partial . #'(not ((-> hio good)))))
+            (if partial ((-> hio clear)))
+            (for ((int64_t i . 0)) (< i got) ((++ i))
+              (let ((uint8_t hex_byte . #'(nth i blk)))
+                ;; Every chunk of a record is a DATA chunk: the high bit is set
+                ;; on all of them, standalone or not. A byte without it is free
+                ;; space, which is where a torn chain link points -- walked
+                ;; naively that is the hexmap read one free byte at a time to
+                ;; its end, and the C++ twin measured exactly that as a vacuum
+                ;; spinning forever.
+                (if (!= (bitand hex_byte 128) 128)
+                    (throw* (MemoryException "the chunk is not an allocated record -- a torn link")))
+                (if (== (bitand hex_byte 64) 64)
+                    (return (pointer_make key address (+ size (size_remainder hex_byte)))))
+                (set size (+ size CHUNK_SIZE))))
+            (if partial
+                (throw* (MemoryException "hexmap ends inside the chunk")))
+            (set at (+ at got)))))
       (return (pointer_null))))
 
   ;; Whether ADDRESS names an allocated record: its first hexmap byte carries
