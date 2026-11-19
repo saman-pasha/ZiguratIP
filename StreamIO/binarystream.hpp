@@ -145,6 +145,15 @@ namespace Zigurat
     virtual void write_std_string(const std::string&);
     virtual void write_std_text(const std::string&);
 
+    // Room for writes up to LENGTH, made before they are written: true when
+    // nothing written up to there can fail for want of room (1.0.3). Every
+    // stream but a mapping's has it (a file grows as it is written); a
+    // mapping widens itself to LENGTH and changes nothing in its file, so a
+    // refusal leaves the stream exactly as it was. The engine asks it of
+    // both its files before it writes a fresh page (mvccs-lib.cicili,
+    // allocate_new_page). Declared LAST, so no virtual before it moves.
+    virtual bool make_room(std::streamsize);
+
     template <typename F> static int64_t pack_size(const F&);
     template <typename F, typename... Rs> static int64_t pack_size(const F&, const Rs&...);
 

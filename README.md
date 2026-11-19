@@ -1013,6 +1013,25 @@ suite passes. Some things are known to be incomplete:
   `HTTP` is complete and callable from generated pages in the meantime.
 - **`ZLib::compress` only implements DEFLATE**; the `ZLIB` and `GZIP` wrappers
   throw.
+- **Under an address-space limit (`ulimit -v`) a store is read, grown or
+  refused, saying so (1.0.3); a refused small allocation inside a call is not
+  yet that.** A mapping reserves what the limit leaves it room for and grows
+  by `mremap`, never losing the mapping it had; a reader reads past its
+  mapping by `pread`, out of line, so a read the mapping holds costs 1.0.2's
+  and one compare more; a thread whose private reader cannot be mapped reads
+  through the canonical pair; and a fresh page is made room for in both files
+  before a byte of it is written, so a growth the limit refuses fails the
+  allocation whole, its message naming the limit. Through 1.0.2 each file
+  reserved a gigabyte, a mapping the limit refused was read as an empty file
+  -- a store of a megabyte answered as one that holds no rows under 4 GB --
+  and a growth refused wrote nothing and was cleared unseen, losing rows a
+  commit said it made. What is left: the engine takes its page-list and
+  free-list mutexes with no guard, so a throw between a lock and its unlock
+  leaves them held, and a call caught there hangs at the next rollback; and
+  `cursor_walk` takes two `calloc`s under the page list's lock unasked, so a
+  refused one is a SIGSEGV. An embedder that catches the engine's exceptions
+  catches them at a store's open alone, where nothing asks for the locks
+  again, and not at a commit or a rollback.
 ## Licence
 
 [GNU General Public License v3](LICENSE). You may use, study, share and modify

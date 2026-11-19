@@ -40,6 +40,7 @@
         (method length () (out int64_t))
         (method flush () (out void))
         (method good () (out bool))
+        (method make_room ((int64_t length)) (out bool))
         (method clear () (out void))
         (method sync_to_disk () (out bool)))))
   (stream-decls)
@@ -882,6 +883,9 @@
   (thread-local) (var int tl_window_reads . 0)
   (thread-local) (var binarystream * tl_rd_hex . nil)
   (thread-local) (var binarystream * tl_rd_data . nil)
+  ;; nonzero once this thread's own pair could not be mapped (reader_ensure):
+  ;; it reads through the canonical pair under the exclusive guard from then on
+  (thread-local) (var int tl_rd_refused . 0)
   ;; the next Streams constructed on this thread would LIKE to be shared;
   ;; the ctor consumes the flag and grants it only when it is safe to
   (thread-local) (var int tl_want_shared . 0)
@@ -901,19 +905,6 @@
   (thread-local) (var int64_t tl_draw_wall . 0)
   (thread-local) (var int64_t tl_draw_cpu . 0)
 
-  ;; a shared guard is granted only to a read whose isolation writes
-  ;; nothing: REPEATABLE READ and SERIALIZABLE stamp shared row locks as
-  ;; they scan -- the lesson of the reverted first attempt at this -- so
-  ;; the lock mode follows the level
-  (func reader_eligible ((Memory * m)) (out int)
-    (if (not (-> m initialized)) (return 0))
-    (if (== (nth 0 (-> m rd_hex_path)) (cast char 0)) (return 0))
-    (if (== tl_txn nil) (return 0))
-    (if (or (== (-> tl_txn isolation_level) REPEATABLE_READ)
-            (== (-> tl_txn isolation_level) SERIALIZABLE))
-        (return 0))
-    (return 1))
-
   ;; MAPSTREAMS, NOT FILESTREAMS. A private filestream's filebuf caches a
   ;; get area and a seek inside it does not reload -- so a reader whose
   ;; block was cached while a fresh page held only its zero-fill kept
@@ -923,29 +914,83 @@
   ;; correct on the immediate re-seek, correct on disk all along. A
   ;; read-only mapbuf is coherent with the file by MAP_SHARED and
   ;; refreshes its length by fstat -- it is what a private reader is.
-  (func reader_ensure ((Memory * m)) (out void)
-    (if (!= tl_rd_hex nil) (return))
-    (set tl_rd_hex (cast (binarystream *)
-                         (new* Zigurat::mapstream (std::string (-> m rd_hex_path))
-                               std::ios::in)))
-    (set tl_rd_data (cast (binarystream *)
-                          (new* Zigurat::mapstream (std::string (-> m rd_data_path))
-                                std::ios::in))))
+  ;;
+  ;; A PAIR THAT CANNOT BE MAPPED IS NO READER (1.0.3). Through 1.0.2 a
+  ;; mapstream whose open was refused was kept and read: under `ulimit -v
+  ;; 4000000' the fourth gigabyte of a process's mappings was refused, the
+  ;; data stream stood at failbit, every read through it came back empty
+  ;; and every state the engine clears was cleared again -- and the store
+  ;; answered as one that holds no rows, saying nothing (cocolog called its
+  ;; every stored predicate unknown; Ambitious's finding 41). The pair is
+  ;; opened once a thread, both or neither, BEFORE a shared hold is granted
+  ;; (reader_eligible asks this), and a thread whose pair was refused reads
+  ;; through the canonical pair under the exclusive guard -- what
+  ;; ZIGURATIP_PARALLEL_READS=0 makes of every thread. Never asked again.
+  ;; 1 the thread has its pair, 0 it has none: reader_ensure, below, whose
+  ;; one load its callers hold inline, and the opening, out of line here.
+  ;; One function with the try and its landing pad saved six registers at
+  ;; every row a shared read took: 22 instructions a row where 1.0.2's
+  ;; check, its callers' own, took next to none (444 422 in a query of
+  ;; 20 000 asserts, the first cut of 1.0.3).
+  (func reader_open ((Memory * m)) (out int)
+    (if (!= tl_rd_refused 0) (return 0))
+    (let ((Zigurat::mapstream * hex . nil) (Zigurat::mapstream * data . nil))
+      (try (block
+             (set hex (new* Zigurat::mapstream (std::string (-> m rd_hex_path)) std::ios::in))
+             (set data (new* Zigurat::mapstream (std::string (-> m rd_data_path)) std::ios::in)))
+           ;; an allocation refused is the same refusal: no pair
+           (catch ()
+             (set tl_rd_refused 1)))
+      (if (or (or (== hex nil) (== data nil))
+              (or (not ((-> hex is_open))) (not ((-> data is_open)))))
+          (block
+            (warn! (fprintf stderr "mvccs[t%04zx] no private reader could be mapped; this thread reads under the exclusive guard\n"
+                            (bitand (cast size_t (pthread_self)) 65535)))
+            (if (!= hex nil) (delete* hex))
+            (if (!= data nil) (delete* data))
+            (set tl_rd_refused 1)
+            (return 0)))
+      (set tl_rd_hex (cast (binarystream *) hex))
+      (set tl_rd_data (cast (binarystream *) data))
+      (return 1)))
+
+  (func reader_ensure ((Memory * m)) (out int)
+    (if (!= tl_rd_hex nil) (return 1))
+    (return (reader_open m)))
+
+  ;; a shared guard is granted only to a read whose isolation writes
+  ;; nothing: REPEATABLE READ and SERIALIZABLE stamp shared row locks as
+  ;; they scan -- the lesson of the reverted first attempt at this -- so
+  ;; the lock mode follows the level. And only to a thread that has its
+  ;; own pair of streams to read through (reader_ensure), asked last.
+  (func reader_eligible ((Memory * m)) (out int)
+    (if (not (-> m initialized)) (return 0))
+    (if (== (nth 0 (-> m rd_hex_path)) (cast char 0)) (return 0))
+    (if (== tl_txn nil) (return 0))
+    (if (or (== (-> tl_txn isolation_level) REPEATABLE_READ)
+            (== (-> tl_txn isolation_level) SERIALIZABLE))
+        (return 0))
+    (return (reader_ensure m)))
 
   ;; which stream a READ goes through: the thread's private one under a
   ;; shared guard, the canonical one everywhere else -- above all under a
   ;; write guard, where the canonical stream is the only place this
-  ;; thread's own unflushed bytes can be read back from
+  ;; thread's own unflushed bytes can be read back from. A private read
+  ;; is reached only through reader_eligible, which opened the pair; one
+  ;; without it would share the canonical stream's position with other
+  ;; readers, so it is refused aloud.
   (func hex_in ((Memory * m)) (out binarystream *)
     (if (!= tl_streams_held nil) (return (-> m hexmap_io)))
     (if (and (== tl_read_mode 0) (== tl_window_reads 0)) (return (-> m hexmap_io)))
-    (reader_ensure m)
+    (if (== 0 (reader_ensure m))
+        (throw* (MemoryException "a private read on a thread with no private reader")))
     (return tl_rd_hex))
 
   (func data_in ((Memory * m)) (out binarystream *)
     (if (!= tl_streams_held nil) (return (-> m data_io)))
     (if (and (== tl_read_mode 0) (== tl_window_reads 0)) (return (-> m data_io)))
-    (reader_ensure m)
+    (if (== 0 (reader_ensure m))
+        (throw* (MemoryException "a private read on a thread with no private reader")))
     (return tl_rd_data))
 
   ;; ==================================================================
@@ -1639,6 +1684,20 @@
         ((-> (-> m data_io) clear)))
     ((-> (-> m data_io) seekp) 0 std::ios::end)
     (let ((int64_t start . #'((-> (-> m data_io) tellp))))
+      ;; A FRESH PAGE'S ROOM IS MADE BEFORE A BYTE OF IT IS WRITTEN (1.0.3).
+      ;; It is the one write that grows the files -- every other write lands
+      ;; inside a page they hold -- and under an address-space limit a
+      ;; mapping store's growth can be refused: its write then writes nothing,
+      ;; and the stream's failure is cleared by the next write here, unseen.
+      ;; The page went into the page list with nothing in the file under it,
+      ;; the rows put in it were lost and the commit that made them said
+      ;; nothing (cocolog under `ulimit -v 26624': a next process read `the
+      ;; row at ordinal 33 does not read as a clause'). Asked first of both
+      ;; files, for the whole page, the room is made or nothing changes, and
+      ;; -1 fails the allocation before anything names the page (allocate).
+      (if (or (not ((-> (-> m data_io) make_room) (+ start (-> m page_size))))
+              (not ((-> (-> m hexmap_io) make_room) (+ (addr_hexmap start) (-> m hbpp)))))
+          (return -1))
       (allocate_page m key start)
       (page_list_insert m key start)
       (set (-> m page_count) (+ (-> m page_count) 1))
@@ -1701,6 +1760,19 @@
       (let ((const uint8_t * key_interned . #'(intern_key key))
             (int64_t start . 0))
         (set start (allocate_new_page m key_interned))
+        ;; no room for the page: refused with the two mutexes given back
+        ;; first, as nothing above unlocks them for a throw, and the limit
+        ;; named where one is set, as a refused open names it
+        (if (< start 0)
+            (let ((char why [256])
+                  (size_t limit . #'(Zigurat::mapbuf::address_space_limit)))
+              (pthread_mutex_unlock (aof (-> m free_list_access)))
+              (pthread_mutex_unlock (aof (-> m page_list_access)))
+              (if (!= limit 0)
+                  (snprintf why 256 "the store's files could not grow: the address space for their mapping was refused, under an address-space limit of %lld MB (ulimit -v)"
+                            (cast llong (/ limit 1048576)))
+                  (snprintf why 256 "%s" "the store's files could not grow: the address space for their mapping was refused"))
+              (throw* (MemoryException why))))
         (free_list_insert m key_interned
                           (+ start (+ PAGEFILE_CONTROL_SIZE actual_size))
                           (- (-> m page_size) (+ PAGEFILE_CONTROL_SIZE actual_size)))

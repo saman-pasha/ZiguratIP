@@ -74,6 +74,19 @@ namespace Zigurat
   // is outgrown. So per-thread read-only streams over a store another
   // stream is appending to keep answering.
   //
+  // UNDER AN ADDRESS-SPACE LIMIT A MAPPING ASKS FOR WHAT IT NEEDS (1.0.3).
+  // RESERVE is address space, and RLIMIT_AS (`ulimit -v') counts it though
+  // nothing is committed: two mappings a store and two more for each thread
+  // that reads it privately took 4 GiB of a 4 GB limit for a store of a
+  // megabyte, and the fourth mapping was refused. Where getrlimit says the
+  // address space is bounded, a mapping reserves twice what it needs (never
+  // less than a CHUNK) and grows by doubling; with no limit it reserves
+  // RESERVE, as before. Either way an ask the system refuses is made again
+  // for what is needed and a sixteenth, and a remap keeps the old mapping
+  // standing until a new one is made (mremap on Linux), so a refused remap
+  // loses nothing: a writer's grow fails, as a full disk's would, and a
+  // reader reads what lies past its mapping by pread.
+  //
   // Durability is sync_to_disk: msync of the written range, then fsync.
   // POSIX only; the server opens a filestream elsewhere.
   class mapbuf : public std::streambuf
@@ -84,6 +97,11 @@ namespace Zigurat
     // bytes the FILE is grown by when a write runs past its end
     static const std::size_t CHUNK;
 
+    // the process's address-space limit in bytes (RLIMIT_AS), 0 for none:
+    // what a mapping's reservation is held to, and what a refused open can
+    // name as its cause
+    static std::size_t address_space_limit();
+
     mapbuf();
     virtual ~mapbuf();
 
@@ -91,7 +109,8 @@ namespace Zigurat
     mapbuf& operator=(const mapbuf&) = delete;
 
     // in: read only. out: read and write, the file created if missing.
-    // trunc: emptied first. Null when the file cannot be opened or mapped.
+    // trunc: emptied first. Null when the file cannot be opened or mapped,
+    // with errno saying why (ENOMEM where the address space was refused).
     mapbuf* open(const std::string& path, std::ios_base::openmode mode);
     mapbuf* close();
     bool is_open() const { return this->_fd >= 0; }
@@ -100,6 +119,12 @@ namespace Zigurat
     // the file's current length (a reader's view is refreshed first)
     std::streamsize size();
     bool sync_to_disk();
+
+    // A WRITER'S ROOM IS MADE BEFORE ITS WRITES (1.0.3): the mapping widened
+    // to cover LENGTH, the file and its length untouched, so a write up to
+    // LENGTH after a true answer cannot fail for want of address space, and
+    // a false one changes nothing. False for a reader.
+    bool make_room(std::streamsize);
 
   protected:
     pos_type seekoff(off_type, std::ios_base::seekdir,
@@ -118,6 +143,9 @@ namespace Zigurat
   private:
     bool refresh();                    // learn the length another stream may have given the file
     bool reserve(std::size_t);         // map at least this many bytes from offset 0
+    bool map_to(std::size_t);          // map exactly this many, the old mapping standing on a refusal
+    std::streamsize read_at(char*, std::streamsize, std::streamsize);  // past the mapping, by pread
+    std::streamsize xsgetn_past(char*, std::streamsize);  // a read the mapping does not hold all of
     bool grow(std::streamsize);        // make the file long enough to write this far (a writer only)
     bool shrink();                     // and cut it back to what was written
     void unmap();

@@ -11,6 +11,11 @@ namespace Zigurat
     return false;
   }
 
+  bool binarystream::make_room(std::streamsize)
+  {
+    return true;
+  }
+
   std::streamsize binarystream::length()
   {
     std::streampos current = this->tellg();

@@ -31,6 +31,8 @@ namespace Zigurat
     // one extension of the file (mapbuf.hpp)
     std::basic_ostream<char_type>& fill_n(size_t, char_type) override;
     bool sync_to_disk() override;
+    // the mapping widened to LENGTH before the writes (mapbuf::make_room)
+    bool make_room(std::streamsize) override;
 
     virtual ~mapstream();
   };

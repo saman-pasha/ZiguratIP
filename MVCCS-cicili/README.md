@@ -1716,6 +1716,49 @@ what it was. (The writer's growth and the reader's length are as they were;
 `cursor_page_hexmap` already read a whole slice, and the other reads are a
 row's own bytes.)
 
+## A store under an address-space limit (1.0.3)
+
+`ulimit -v` (RLIMIT_AS) counts the address space a mapping RESERVES, though
+nothing of it is committed, and through 1.0.2 each `mapbuf` reserved a
+gigabyte: the canonical pair two, and each thread that reads privately two
+more. A mapping the limit refused left its stream at failbit, and the engine
+read through it: a thread's private pair that was never mapped answered
+every read with nothing, and the store answered as one that holds no rows,
+saying nothing (cocolog called every stored predicate unknown under
+`ulimit -v 4000000`). A writer's growth refused the same way wrote nothing
+under a page already in the page list, the stream's failure cleared unseen by
+the next write: the commit said nothing and the rows were lost. The streams'
+half -- a mapping that asks for what it needs under a limit, a remap that
+keeps the mapping it had, a read past a mapping by `pread`, a rollback's
+fill with no allocation -- is in `StreamIO` (the top-level README's 1.0.3).
+The engine's:
+
+- **A pair that cannot be mapped is no reader** (`reader_open`): a thread's
+  private pair is opened once, both or neither, before a shared hold is
+  granted (`reader_eligible` asks it last), and a thread whose pair was
+  refused -- `is_open` false, or the allocation itself refused -- reads
+  through the canonical pair under the exclusive guard from then on, what
+  `ZIGURATIP_PARALLEL_READS=0` makes of every thread, saying so under
+  `MVCCS_DEBUG=warn`. `hex_in` and `data_in` refuse a private read on a
+  thread with no pair aloud. `reader_ensure` is the check alone, which its
+  callers hold inline: as one function with the `try` and its landing pad
+  it saved six registers at every row a shared read took, 22 instructions a
+  row where 1.0.2's check took next to none.
+- **A fresh page's room is made in both files before a byte of it is
+  written** (`allocate_new_page`, `binarystream::make_room`): it is the one
+  write that grows the files, and a refusal returns -1 before anything names
+  the page. `allocate` then gives the free-list and page-list mutexes back
+  and throws, naming the limit: `the store's files could not grow: the
+  address space for their mapping was refused, under an address-space limit
+  of N MB (ulimit -v)`.
+
+**What is not done**: the page-list and free-list mutexes are taken with no
+guard, so a throw between a lock and its unlock leaves them held, and
+`cursor_walk` takes two `calloc`s under the page list's lock unasked (a
+refused 16 bytes is a SIGSEGV under `run_assert_clause`). That is why no
+catch stands at a commit or a rollback: the first cut of 1.0.3 caught
+`bad_alloc` there and hung at the next rollback.
+
 ## Hard debugging, without changing a line
 
 Cicili ships four logging macros — `info!`, `warn!`, `debug!`, `syslog!` —
