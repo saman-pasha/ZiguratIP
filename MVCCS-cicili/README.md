@@ -1752,12 +1752,85 @@ The engine's:
   address space for their mapping was refused, under an address-space limit
   of N MB (ulimit -v)`.
 
-**What is not done**: the page-list and free-list mutexes are taken with no
-guard, so a throw between a lock and its unlock leaves them held, and
-`cursor_walk` takes two `calloc`s under the page list's lock unasked (a
-refused 16 bytes is a SIGSEGV under `run_assert_clause`). That is why no
-catch stands at a commit or a rollback: the first cut of 1.0.3 caught
-`bad_alloc` there and hung at the next rollback.
+**What 1.0.3 left**: the page-list and free-list mutexes were taken with no
+guard, so a throw between a lock and its unlock left them held, and
+`cursor_walk` took two `calloc`s under the page list's lock unasked (a
+refused 16 bytes was a SIGSEGV under `run_assert_clause`). The first cut of
+1.0.3 caught `bad_alloc` at a commit and hung at the next rollback. 1.0.4
+does both, below.
+
+## A refused allocation, under the engine's locks or not (1.0.4)
+
+cocolog's sweep (its test/refuse.c, placed before glibc's allocator) refuses
+each request a write makes in turn: once, then two, three and four times in
+a row, then every one from it to the stretch's end. One fixture is a green
+task's two writes on a thread that commits each where it is made, the other
+a host's assert that commits at its end. On 1.0.3, of the 93 requests of the
+first refused once each, 16 hung, 14 aborted and 6 were a SIGSEGV. Of the 80
+of the second, 24 hung and 6 were a SIGSEGV. On 1.0.4 all 865 runs of the
+sweep end with an answer, an error said or a host out of memory, and a
+second process reads every store back. Each rule below was taken out of a
+build of its own over the rest, and cocolog's test/store-lock.pl run on it
+(`refused_read`'s `rr_any`, `rr_cursor` and `rr_hint`):
+
+- **Every lock a throw can cross is a `MutexGuard`**, taken by its
+  constructor and given back by its destructor however the scope leaves.
+  It is the sequences' guard, moved to the top of the file, and now used by
+  `intern_key`, `allocate`, `free_pointer`, `drop_key_pages`, the walks'
+  snapshots, `key_records`, the tail cache's put, and the log index's
+  registry and runs. Through 1.0.3 the rest were a bare lock with an unlock
+  before each return. A `new` refused under the page list's and the free
+  list's locks left both held, and the rollback the catcher ran next took
+  the page list's again and waited for ever on itself. The server's
+  connection teardown is such a rollback. With `allocate`'s two holds alone
+  made bare for a throw, 84 runs of the sweep at one, two and three in a
+  row hung.
+- **The walks ask their callocs**: `cursor_walk`'s and `dead_pointers`'
+  page snapshots, and the walked set's growth, throw std::bad_alloc where
+  they wrote through the null that a refused 16 bytes gave them.
+  `cursor_walk`'s unasked again, 40 of the sweep's runs ended by a SIGSEGV.
+- **A walk's count comes down however the walk leaves** (`CursorCount`).
+  Through 1.0.3 a throw out of a walk kept the thread's count, and sixteen
+  such throws left every walk after them refused, `maximum cursor count`,
+  with memory to spare: kept again, a REPL whose walks were refused their
+  memory refused its next query's commit so, and the row it wrote was lost.
+  The repeatable-read retry hands its count back before it walks again, as
+  it always has.
+- **A freed span there is no memory to list is left out of the free list**
+  (`free_list_insert` answers without throwing): the list is a cache over
+  the hexmap, in which the span is already free, and the next open lists it
+  again; until then it is a leak of a few chunks. A fresh page's tail is
+  such a span, and a write whose tail entry is refused is made: thrown
+  again, 24 runs of the sweep at one and two in a row refused the write
+  instead. `FREE_HASHKEY` is interned at the open, so a page's return to
+  `__FREE__` interns nothing, and a rollback's frees finish whatever memory
+  says.
+- **Nothing throws after a commit's intention**. `log_after_sync` lists this
+  store's log indexes under a try, and a list there is no memory for frees
+  nothing now: the doomed runs wait for the next sync. The frees it does
+  make, of a merged log's records, are the frees above, which allocate
+  nothing. With the list unguarded, a commit was refused and rolled back
+  after its intention was on disk: a green task's second write to a
+  predicate, whose commit makes the list's only request of 8 bytes and its
+  only one of 16. cocolog's writes free no merged log's records (72 commits
+  of a predicate asked for no free-list entry). What a commit may still
+  refuse is the index entries it maps first (`idx_pending_apply`), before
+  its intention, and a rollback undoes them as any staged row. cocolog's
+  embedded store catches that refusal, rolls back and says so.
+- **A tail hint there is no memory for is no hint**: the next append reads
+  the tree, as it does for a key the cache never saw. Thrown again, a
+  refusal of either of the hint's two growths refused the write it was the
+  hint of, or that write's commit.
+
+**What is not done**: a fresh page's entry is still made after the page is
+in the files, and a refusal there throws (both locks given back) over a page
+no list names until the next open lists it -- a leak of a page. Making it
+and the tail's entry before anything changed was tried and taken out: the
+tail's entry refused then refused the write, which the engine without it
+makes (the 24 runs above). A B-tree map that a refusal stops part way
+through is rolled back as any staged row is; the sweep holds that for the
+indexes cocolog's writes reach, and nothing holds it for a split of a root.
+The sweep's fixtures reach no log merge.
 
 ## Hard debugging, without changing a line
 

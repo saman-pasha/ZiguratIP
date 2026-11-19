@@ -1014,8 +1014,9 @@ suite passes. Some things are known to be incomplete:
 - **`ZLib::compress` only implements DEFLATE**; the `ZLIB` and `GZIP` wrappers
   throw.
 - **Under an address-space limit (`ulimit -v`) a store is read, grown or
-  refused, saying so (1.0.3); a refused small allocation inside a call is not
-  yet that.** A mapping reserves what the limit leaves it room for and grows
+  refused, saying so (1.0.3); and since 1.0.4 a refused small allocation
+  inside a call is a std::bad_alloc that leaves every lock free and the store
+  as it was.** A mapping reserves what the limit leaves it room for and grows
   by `mremap`, never losing the mapping it had; a reader reads past its
   mapping by `pread`, out of line, so a read the mapping holds costs 1.0.2's
   and one compare more; a thread whose private reader cannot be mapped reads
@@ -1025,13 +1026,17 @@ suite passes. Some things are known to be incomplete:
   reserved a gigabyte, a mapping the limit refused was read as an empty file
   -- a store of a megabyte answered as one that holds no rows under 4 GB --
   and a growth refused wrote nothing and was cleared unseen, losing rows a
-  commit said it made. What is left: the engine takes its page-list and
+  commit said it made. Through 1.0.3 the engine took its page-list and
   free-list mutexes with no guard, so a throw between a lock and its unlock
-  leaves them held, and a call caught there hangs at the next rollback; and
-  `cursor_walk` takes two `calloc`s under the page list's lock unasked, so a
-  refused one is a SIGSEGV. An embedder that catches the engine's exceptions
-  catches them at a store's open alone, where nothing asks for the locks
-  again, and not at a commit or a rollback.
+  left them held and the rollback after it hung, the server's connection
+  teardown among them; and `cursor_walk` wrote its page snapshot through a
+  `calloc` it did not ask, a SIGSEGV for a refused 16 bytes. 1.0.4 guards
+  every lock a throw can cross, asks the walks' callocs and gives a refused
+  walk's cursor back, lets nothing after a commit's intention throw, and
+  takes a tail hint there is no memory for as none (MVCCS-cicili/README.md,
+  1.0.4): an embedder may catch std::bad_alloc at a call, a commit and a
+  rollback, and roll back. A page's entry refused after the page is in the
+  files leaves a page no list names until the next open.
 ## Licence
 
 [GNU General Public License v3](LICENSE). You may use, study, share and modify

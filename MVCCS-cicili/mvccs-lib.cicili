@@ -437,6 +437,26 @@
     (virtual) (dtor ()))
 
   ;; ==================================================================
+  ;; A lock the way the original holds its _guard: RAII, so a refusal
+  ;; thrown from under it still lets the next caller in. The sequences'
+  ;; through 1.0.3, and since 1.0.4 every lock a throw can cross -- a
+  ;; refused allocation's bad_alloc above all. Through 1.0.3 the rest
+  ;; were a bare pthread_mutex_lock with an unlock before each return: a
+  ;; `new' refused under the page list's and the free list's locks left
+  ;; both held, and the rollback the throw's catcher ran next took the
+  ;; page list's again and waited for ever on itself (cocolog's sweep of
+  ;; refused requests: a write-through whose 22nd request was refused
+  ;; hung, and so did 15 more of its 93, one refusal each).
+  ;; ==================================================================
+  (struct MutexGuard
+    (member pthread_mutex_t * mtx)
+    (ctor ((pthread_mutex_t * mx))
+      (init (mtx mx))
+      (pthread_mutex_lock ($ this mtx)))
+    (dtor ()
+      (pthread_mutex_unlock ($ this mtx))))
+
+  ;; ==================================================================
   ;; Interned hash keys. Every Pointer's hash_key aims at one canonical
   ;; 20-byte copy that lives for the process, which removes the whole
   ;; class of who-owns-this-key lifetime questions the multimaps had.
@@ -448,21 +468,20 @@
   (var pthread_mutex_t intern_access . PTHREAD_MUTEX_INITIALIZER)
   (var KeyIntern * intern_head . nil)
 
+  ;; a key new to the process is copied, and a copy refused throws with
+  ;; the lock given back and the list as it was
   (func intern_key ((const uint8_t * key)) (out const uint8_t *)
-    (pthread_mutex_lock (aof intern_access))
-    (let ((KeyIntern * e . #'intern_head))
-      (while (!= e nil)
-        (if (== (memcmp (-> e key) key (cast size_t HASHKEY_SIZE)) 0)
-            (block
-              (pthread_mutex_unlock (aof intern_access))
-              (return (-> e key))))
-        (set e (-> e next)))
-      (let ((KeyIntern * fresh . #'(new* KeyIntern)))
-        (memcpy (-> fresh key) key (cast size_t HASHKEY_SIZE))
-        (set (-> fresh next) intern_head)
-        (set intern_head fresh)
-        (pthread_mutex_unlock (aof intern_access))
-        (return (-> fresh key)))))
+    (letin* ((hold (MutexGuard (aof intern_access))))
+      (let ((KeyIntern * e . #'intern_head))
+        (while (!= e nil)
+          (if (== (memcmp (-> e key) key (cast size_t HASHKEY_SIZE)) 0)
+              (return (-> e key)))
+          (set e (-> e next)))
+        (let ((KeyIntern * fresh . #'(new* KeyIntern)))
+          (memcpy (-> fresh key) key (cast size_t HASHKEY_SIZE))
+          (set (-> fresh next) intern_head)
+          (set intern_head fresh)
+          (return (-> fresh key))))))
 
   ;; ==================================================================
   ;; The page list and the free list -- std::multimap in the original,
@@ -1600,10 +1619,23 @@
   (func free_slot ((const uint8_t * key) (int64_t size)) (out int64_t)
     (return (+ (* (key_bucket key) FREE_CLASSES) (free_class size))))
 
+  ;; A FREED SPAN THERE IS NO MEMORY TO LIST IS LEFT OUT OF THE LIST, AND
+  ;; NOTHING THROWS (1.0.4): a fresh page's tail is such a span, so a write
+  ;; whose tail entry is refused is made, and log_free_doomed frees a merged
+  ;; log's records after a commit's intention is on disk, where a throw is a
+  ;; commit neither made nor refused (log_after_sync). The list is a cache
+  ;; over the hexmap, which the span is already free in, and the next open
+  ;; lists it again (the walk in memory_initialize registers every free
+  ;; run); until then the span is not reused -- a leak of a few chunks.
+  ;; KEY is interned by every caller -- a page's key, a pointer's -- so
+  ;; the intern finds it and allocates nothing.
   (func free_list_insert ((Memory * m) (const uint8_t * key)
                           (int64_t address) (int64_t size)) (out void)
-    (let ((FreeEntry * e . #'(new* FreeEntry))
+    (let ((FreeEntry * e . nil)
           (int64_t slot . #'(free_slot key size)))
+      (try (set e (new* FreeEntry))
+           (catch () (set e nil)))
+      (if (== e nil) (return))
       (set (-> e key) (intern_key key))
       (set (-> e address) address)
       (set (-> e size) size)
@@ -1708,8 +1740,11 @@
       (if (> actual_size (- (-> m page_size) (+ PAGEFILE_CONTROL_SIZE CONTROL_SIZE)))
           (throw* (MemoryException "allocation overflow")))
 
-      (pthread_mutex_lock (aof (-> m page_list_access)))
-      (pthread_mutex_lock (aof (-> m free_list_access)))
+      ;; both lists' locks for the whole allocation, given back by the holds
+      ;; however it leaves (1.0.4): the page list's first, as every taker
+      ;; of the two takes them
+      (letin* ((plh (MutexGuard (aof (-> m page_list_access)))))
+      (letin* ((flh (MutexGuard (aof (-> m free_list_access)))))
 
       ;; a fit from the free list: the span's own class, a bounded walk,
       ;; then the first of this key's spans in any larger class. A free
@@ -1752,22 +1787,20 @@
                   (set slot (free_slot (-> got key) (-> got size)))
                   (set (-> got next) (nth slot (-> m free_heads)))
                   (set (nth slot (-> m free_heads)) got)))
-              (pthread_mutex_unlock (aof (-> m free_list_access)))
-              (pthread_mutex_unlock (aof (-> m page_list_access)))
               (return p))))
 
-      ;; nothing fits: a new page, its tail registered free
+      ;; nothing fits: a new page, its tail registered free. A page's entry
+      ;; refused throws after the page is in the files, which then holds a
+      ;; page no list names until the next open lists it; the holds give
+      ;; both locks back (1.0.4)
       (let ((const uint8_t * key_interned . #'(intern_key key))
             (int64_t start . 0))
         (set start (allocate_new_page m key_interned))
-        ;; no room for the page: refused with the two mutexes given back
-        ;; first, as nothing above unlocks them for a throw, and the limit
-        ;; named where one is set, as a refused open names it
+        ;; no room for the page: refused, the limit named where one is set,
+        ;; as a refused open names it
         (if (< start 0)
             (let ((char why [256])
                   (size_t limit . #'(Zigurat::mapbuf::address_space_limit)))
-              (pthread_mutex_unlock (aof (-> m free_list_access)))
-              (pthread_mutex_unlock (aof (-> m page_list_access)))
               (if (!= limit 0)
                   (snprintf why 256 "the store's files could not grow: the address space for their mapping was refused, under an address-space limit of %lld MB (ulimit -v)"
                             (cast llong (/ limit 1048576)))
@@ -1776,9 +1809,7 @@
         (free_list_insert m key_interned
                           (+ start (+ PAGEFILE_CONTROL_SIZE actual_size))
                           (- (-> m page_size) (+ PAGEFILE_CONTROL_SIZE actual_size)))
-        (pthread_mutex_unlock (aof (-> m free_list_access)))
-        (pthread_mutex_unlock (aof (-> m page_list_access)))
-        (return (pointer_make key_interned (+ start PAGEFILE_CONTROL_SIZE) size)))))
+        (return (pointer_make key_interned (+ start PAGEFILE_CONTROL_SIZE) size)))))))
 
 
   ;; ==================================================================
@@ -1860,8 +1891,14 @@
       (set full_count count)
       (set begin from)
 
-      (pthread_mutex_lock (aof (-> m page_list_access)))
-      (pthread_mutex_lock (aof (-> m free_list_access)))
+      ;; NOTHING BELOW ALLOCATES (1.0.4): a span is listed in an entry or
+      ;; left out (free_list_insert), and a page goes back under
+      ;; FREE_HASHKEY, which the open interned -- so the frees a commit
+      ;; makes after its intention throw nothing (log_free_doomed), and a
+      ;; rollback's finish whatever memory says. The holds are for anything
+      ;; else that throws.
+      (letin* ((plh (MutexGuard (aof (-> m page_list_access)))))
+      (letin* ((flh (MutexGuard (aof (-> m free_list_access)))))
 
       ;; a failed read poisons the stream and every write after it no-ops --
       ;; writes clear first, exactly as the read accessors do
@@ -1911,9 +1948,7 @@
                       break))
                 (set e (-> e key_next)))))
         (free_list_insert m (-> p hash_key) (* begin CHUNK_SIZE) (* full_count CHUNK_SIZE)))
-
-      (pthread_mutex_unlock (aof (-> m free_list_access)))
-      (pthread_mutex_unlock (aof (-> m page_list_access)))))
+      (cast void 0)))))
 
   ;; ==================================================================
   ;; Transaction plumbing
@@ -2686,6 +2721,25 @@
 
   (func mvccs_cursor_steps () (out int64_t) (return tl_cursor_steps))
 
+  ;; A WALK'S COUNT GIVEN BACK HOWEVER THE WALK LEAVES (1.0.4). Through
+  ;; 1.0.3 the count came down at the walk's last line alone: a throw out
+  ;; of a walk -- a callback's, the count's own refusal, a snapshot there
+  ;; was no memory for -- kept it, and sixteen of them on one thread left
+  ;; every walk after refused, `maximum cursor count'. RELEASE is the
+  ;; repeatable-read retry's, which hands its count back before it walks
+  ;; again, as it always has.
+  (struct CursorCount
+    (member int held_)
+    (method release () (out void)
+      (if (!= ($ this held_) 0)
+          (block
+            (set tl_cursor_id (- tl_cursor_id 1))
+            (set ($ this held_) 0))))
+    (ctor ()
+      (init (held_ 1)))
+    (dtor ()
+      (($ this release))))
+
   ;; One seek and one read bring a page's whole hexmap slice into BUF, and
   ;; the walk parses it from memory. What this replaces was the walk's cost:
   ;; an absolute seek and byte-at-a-time reads PER RECORD through a buffered
@@ -2716,6 +2770,7 @@
         (out void)
     (dba_watch0 m "Cursor")
     (set tl_cursor_id (+ tl_cursor_id 1))
+    (letin* ((cur (CursorCount)))
     (if (>= tl_cursor_id MAX_CURSOR_COUNT)
         (throw* (MemoryException "maximum cursor count")))
 
@@ -2758,7 +2813,10 @@
               (int64_t page_cap . 1)
               (const uint8_t ** page_keys . nil)
               (int64_t * page_addrs . nil))
-        (pthread_mutex_lock (aof (-> m page_list_access)))
+        ;; the snapshot under the page list's lock, given back by the hold
+        ;; however the block leaves (1.0.4)
+        (block
+         (letin* ((plh (MutexGuard (aof (-> m page_list_access)))))
         ;; THIS KEY'S CHAIN, not the store's list: the count and the
         ;; snapshot are both the size of the table, not of everything
         ;; ever written -- see "The page list and the free list"
@@ -2770,6 +2828,16 @@
         (set page_keys (cast (const uint8_t **)
                              (calloc (cast size_t page_cap) (sizeof size_t))))   ;; a pointer's size: sizeof takes one token
         (set page_addrs (cast (int64_t *) (calloc (cast size_t page_cap) (sizeof int64_t))))
+        ;; A SNAPSHOT THERE IS NO MEMORY FOR IS A REFUSAL (1.0.4), thrown
+        ;; as one: through 1.0.3 the arrays were written through null, a
+        ;; SIGSEGV for a refused 16 bytes (cocolog's sweep of refused
+        ;; requests, a write-through's 24th)
+        (if (or (== page_keys nil) (== page_addrs nil))
+            (block
+              (free (cast (void *) page_keys))
+              (free (cast (void *) page_addrs))
+              (free (cast (void *) walked))
+              (throw* (std::bad_alloc))))
         (let ((PageEntry * e . #'(page_chain m hash_key)))
           (while (!= e nil)
             (if (== (memcmp (-> e key) hash_key (cast size_t HASHKEY_SIZE)) 0)
@@ -2777,6 +2845,12 @@
                   (if (>= pn walked_cap)
                       (let ((int64_t ncap . #'(* 2 (+ pn 1024)))
                             (uint8_t * grown . #'(cast (uint8_t *) (calloc (cast size_t ncap) 1))))
+                        (if (== grown nil)
+                            (block
+                              (free (cast (void *) page_keys))
+                              (free (cast (void *) page_addrs))
+                              (free (cast (void *) walked))
+                              (throw* (std::bad_alloc))))
                         (if (!= walked nil)
                             (block
                               (memcpy (cast (void *) grown) (cast (void *) walked)
@@ -2791,7 +2865,7 @@
                         (set page_total (+ page_total 1))))))
             (set tl_cursor_steps (+ tl_cursor_steps 1))
             (set e (-> e key_next))))
-        (pthread_mutex_unlock (aof (-> m page_list_access)))
+        (cast void 0)))
 
         (if (== page_total 0) (set walk_done 1))
         ;; marked walked before the walk, as before: a page that appears
@@ -2911,7 +2985,7 @@
                                                        (rollback_transaction_to m (-> tl_txn query_time))
                                                        (usleep 10000)
                                                        (if (!= streams nil) ((-> streams lock)))
-                                                       (set tl_cursor_id (- tl_cursor_id 1))
+                                                       (($ cur release))
                                                        (cursor_walk m hash_key streams ctx callback)
                                                        (return))))))))
 
@@ -2986,8 +3060,7 @@
           (free (cast (void *) page_keys))
           (free (cast (void *) page_addrs))))
         (if (!= walked nil) (free (cast (void *) walked)))))
-
-    (set tl_cursor_id (- tl_cursor_id 1)))
+    (cast void 0)))
 
   ;; read one row's bytes into OBJ (which carries its Pointer), under a
   ;; guard of its own -- the cursor has handed the streams back by the
@@ -3229,7 +3302,11 @@
           (const uint8_t ** page_keys . nil)
           (int64_t * page_addrs . nil))
 
-      (pthread_mutex_lock (aof (-> m page_list_access)))
+      ;; the snapshot under the page list's lock, as cursor_walk's (1.0.4):
+      ;; the hold gives it back, and a snapshot there is no memory for is
+      ;; thrown as the refusal it is, where it was written through null
+      (block
+       (letin* ((plh (MutexGuard (aof (-> m page_list_access)))))
       (let ((PageEntry * e . #'(page_chain m hash_key)))
         (while (!= e nil)
           (set page_cap (+ page_cap 1))
@@ -3237,6 +3314,11 @@
       (set page_keys (cast (const uint8_t **)
                            (calloc (cast size_t page_cap) (sizeof size_t))))   ;; a pointer's size: sizeof takes one token
       (set page_addrs (cast (int64_t *) (calloc (cast size_t page_cap) (sizeof int64_t))))
+      (if (or (== page_keys nil) (== page_addrs nil))
+          (block
+            (free (cast (void *) page_keys))
+            (free (cast (void *) page_addrs))
+            (throw* (std::bad_alloc))))
       (let ((PageEntry * e . #'(page_chain m hash_key)))
         (while (!= e nil)
           (if (== (memcmp (-> e key) hash_key (cast size_t HASHKEY_SIZE)) 0)
@@ -3245,7 +3327,7 @@
                 (set (nth page_total page_addrs) (-> e address))
                 (set page_total (+ page_total 1))))
           (set e (-> e key_next))))
-      (pthread_mutex_unlock (aof (-> m page_list_access)))
+      (cast void 0)))
 
       (let ((int64_t page_n . 0))
         (while (< page_n page_total)
@@ -3659,6 +3741,10 @@
     (pthread_mutex_init (aof (-> m data_access)) nil)
     (pthread_mutex_init (aof (-> m page_list_access)) nil)
     (pthread_mutex_init (aof (-> m free_list_access)) nil)
+    ;; the key a freed page goes back under, interned here where a refusal
+    ;; refuses the open, so free_pointer's rekey allocates nothing -- a
+    ;; commit's frees after its intention among them (1.0.4)
+    (intern_key FREE_HASHKEY)
     (set (nth 0 (-> m rd_hex_path)) (cast char 0))
     (set (nth 0 (-> m rd_data_path)) (cast char 0))
     ;; writer-preferring where the platform offers it: eight pollers
@@ -4210,18 +4296,23 @@
     (if (== (-> (-> idx m) bt_cache) nil) (return))
     (let ((BTCache * c . #'(cast (BTCache *) (-> (-> idx m) bt_cache)))
           (int found . 0))
-      (pthread_mutex_lock (aof (-> c access)))
+      (letin* ((hold (MutexGuard (aof (-> c access)))))
       (for ((size_t i . 0)) (and (< i (($ (-> c tails) size))) (== found 0)) ((++ i))
         (if (== 0 (memcmp ($ (nth i (-> c tails)) key) (-> idx hash_key) (cast size_t HASHKEY_SIZE)))
             (let ((const uint8_t * kept . #'($ (nth i (-> c tails)) key)))
               (set (nth i (-> c tails)) (cof t))
               (set ($ (nth i (-> c tails)) key) kept)
               (set found 1))))
+      ;; A HINT THERE IS NO MEMORY FOR IS NO HINT (1.0.4): the next append
+      ;; reads the tree, as it does for a key the cache never saw, where a
+      ;; throw here failed the map of an entry already in the tree
       (if (== found 0)
           (let ((BTTail fresh . #'(cof t)))
-            (set ($ fresh key) (intern_key (-> idx hash_key)))
-            (($ (-> c tails) push_back) fresh)))
-      (pthread_mutex_unlock (aof (-> c access)))))
+            (try (block
+                   (set ($ fresh key) (intern_key (-> idx hash_key)))
+                   (($ (-> c tails) push_back) fresh))
+                 (catch () (cast void 0)))))
+      (cast void 0))))
 
   ;; IDX's hint forgotten -- or, with NODE not -1, only if it names that
   ;; leaf. The entry stays, empty.
@@ -6274,8 +6365,10 @@
   (func drop_key_pages ((Memory * m) (const uint8_t * key)) (out void)
     ;; whole pages go back: every cached record of this key is stale
     (bt_cache_reset m)
-    (pthread_mutex_lock (aof (-> m page_list_access)))
-    (pthread_mutex_lock (aof (-> m free_list_access)))
+    ;; given back however this leaves (1.0.4); nothing below allocates --
+    ;; FREE_HASHKEY was interned at the open
+    (letin* ((plh (MutexGuard (aof (-> m page_list_access)))))
+    (letin* ((flh (MutexGuard (aof (-> m free_list_access)))))
     ;; the key's free entries first: their space is about to sit inside
     ;; __FREE__ pages and must not be handed out under the old key
     (let ((int64_t base . #'(* (key_bucket key) FREE_CLASSES)))
@@ -6302,8 +6395,7 @@
               (allocate_page m FREE_HASHKEY (-> e address))
               (page_rekey m e FREE_HASHKEY)))
         (set e nxt)))
-    (pthread_mutex_unlock (aof (-> m free_list_access)))
-    (pthread_mutex_unlock (aof (-> m page_list_access))))
+    (cast void 0))))
 
   (func bt_drop_storage ((BTreeIndex * idx) (Memory * m)) (out void)
     ;; this transaction's own queued entries reach the tree first
@@ -6463,13 +6555,15 @@
   (func key_records ((Memory * m) (const uint8_t * key) (void * ctx)
                      (func cb ((void * c) (Pointer * p)) (out void))) (out void)
     (let ((logaddrs_t pages))
-      (pthread_mutex_lock (aof (-> m page_list_access)))
+      ;; a push refused throws with the lock given back (1.0.4)
+      (block
+       (letin* ((plh (MutexGuard (aof (-> m page_list_access)))))
       (let ((PageEntry * e . #'(page_chain m key)))
         (while (!= e nil)
           (if (== (memcmp (-> e key) key (cast size_t HASHKEY_SIZE)) 0)
               (($ pages push_back) (-> e address)))
           (set e (-> e key_next))))
-      (pthread_mutex_unlock (aof (-> m page_list_access)))
+      (cast void 0)))
       (for ((size_t pn . 0)) (< pn (($ pages size))) ((++ pn))
         (let ((int64_t page_address . #'(nth pn pages))
               (uint8_t hexbuf [4096])
@@ -6636,9 +6730,9 @@
       (if (!= replaced nil) (set ($ rec list) (cof replaced)))
       (offline_insert (-> li m) (-> li key) (cast (BaseTable *) (aof rec)))
       (set (-> run head) ($ ($ rec pointer) address))
-      (pthread_mutex_lock (aof (-> li access)))
-      (($ (-> li runs) push_back) run)
-      (pthread_mutex_unlock (aof (-> li access)))))
+      ;; a push refused throws with the lock given back (1.0.4)
+      (letin* ((hold (MutexGuard (aof (-> li access)))))
+        (($ (-> li runs) push_back) run))))
 
   (func log_write_run ((LogIndex * li) (logents_t * ents) (logaddrs_t * replaced)) (out void)
     (let ((LogWriter w))
@@ -7061,7 +7155,9 @@
   (func log_pend_start ((LogIndex * li) (int64_t tier)) (out LogPend *)
     (let ((LogPend * p . nil)
           (int64_t have . 0))
-      (pthread_mutex_lock (aof (-> li access)))
+      ;; a `new' or a push refused throws with the lock given back (1.0.4)
+      (block
+       (letin* ((hold (MutexGuard (aof (-> li access)))))
       (if (== (nth tier (-> li pending)) nil)
           (block
             (for ((size_t i . 0)) (< i (($ (-> li runs) size))) ((++ i))
@@ -7081,7 +7177,7 @@
                             (($ (-> p runs) push_back) r)
                             (($ (-> p ids) push_back) (-> r id))))))
                   (set (nth tier (-> li pending)) p)))))
-      (pthread_mutex_unlock (aof (-> li access)))
+      (cast void 0)))
       (if (!= p nil)
           (block
             (($ (-> p its) resize) (($ (-> p runs) size)))
@@ -7155,7 +7251,9 @@
         (set merged 0)
         (let ((logruns_t group)
               (int64_t tier . -1))
-          (pthread_mutex_lock (aof (-> li access)))
+          ;; a push refused throws with the lock given back (1.0.4)
+          (block
+           (letin* ((hold (MutexGuard (aof (-> li access)))))
           (for ((int64_t t . 0)) (and (< t LOG_TIERS) (< tier 0)) ((++ t))
             (let ((int64_t have . 0))
               (for ((size_t i . 0)) (< i (($ (-> li runs) size))) ((++ i))
@@ -7167,7 +7265,7 @@
                 (let ((LogRun * r . #'(nth i (-> li runs))))
                   (if (== (-> r tier) tier)
                       (($ group push_back) r)))))
-          (pthread_mutex_unlock (aof (-> li access)))
+          (cast void 0)))
           (if (>= tier 0)
               (block
                 (log_merge li (aof group) 0 0)
@@ -7260,15 +7358,24 @@
             (let ((Pointer p . #'(pointer_at (-> li m) (-> li key) (nth i gone))))
               (free_pointer (-> li m) (aof p)))))))
 
+  ;; NOTHING THROWS FROM HERE (1.0.4): a commit calls it with its
+  ;; intention already on disk, where a throw is a commit neither made nor
+  ;; refused. A list of this store's indexes there is no memory for frees
+  ;; nothing now -- the doomed runs wait for the next sync, as a run a
+  ;; merge replaced waits for the sync that makes the merge durable -- and
+  ;; log_free_doomed allocates nothing (free_pointer lists or leaks).
   (func log_after_sync ((Memory * m)) (out void)
     (if (== log_registry nil) (return))
     (let ((logindexes_t mine))
-      (pthread_mutex_lock (aof log_registry_access))
-      (for ((size_t i . 0)) (< i ((-> log_registry size))) ((++ i))
-        (let ((LogIndex * cand . #'(nth i (cof log_registry))))
-          (if (== (-> cand m) m)
-              (($ mine push_back) cand))))
-      (pthread_mutex_unlock (aof log_registry_access))
+      (try
+        (block
+          (letin* ((hold (MutexGuard (aof log_registry_access))))
+            (for ((size_t i . 0)) (< i ((-> log_registry size))) ((++ i))
+              (let ((LogIndex * cand . #'(nth i (cof log_registry))))
+                (if (== (-> cand m) m)
+                    (($ mine push_back) cand))))
+            (cast void 0)))
+        (catch () (($ mine clear))))
       (for ((size_t i . 0)) (< i (($ mine size))) ((++ i))
         (log_free_doomed (nth i mine)))))
 
@@ -7277,13 +7384,15 @@
   (func log_table_truncated ((Memory * m) (const uint8_t * table_key)) (out int)
     (if (== log_registry nil) (return 0))
     (let ((logindexes_t hit))
-      (pthread_mutex_lock (aof log_registry_access))
+      ;; a push refused throws with the lock given back (1.0.4)
+      (block
+       (letin* ((hold (MutexGuard (aof log_registry_access))))
       (for ((size_t i . 0)) (< i ((-> log_registry size))) ((++ i))
         (let ((LogIndex * li . #'(nth i (cof log_registry))))
           (if (and (== (-> li m) m)
                    (== 0 (memcmp (-> (-> li idx) table_key) table_key (cast size_t HASHKEY_SIZE))))
               (($ hit push_back) li))))
-      (pthread_mutex_unlock (aof log_registry_access))
+      (cast void 0)))
       (for ((size_t i . 0)) (< i (($ hit size))) ((++ i))
         (log_drop (nth i hit)))
       (return (? (> (($ hit size)) 0) 1 0))))
@@ -7294,7 +7403,10 @@
   (func log_register ((BTreeIndex * idx) (int * known)) (out LogIndex *)
     (let ((LogIndex * li . nil))
       (set (cof known) 0)
-      (pthread_mutex_lock (aof log_registry_access))
+      ;; the find and the make under the registry's lock, given back by the
+      ;; hold however they leave (1.0.4): a `new' or a push refused throws
+      (block
+       (letin* ((hold (MutexGuard (aof log_registry_access))))
       (if (== log_registry nil) (set log_registry (new* logindexes_t)))
       (for ((size_t i . 0)) (< i ((-> log_registry size))) ((++ i))
         (let ((LogIndex * cand . #'(nth i (cof log_registry))))
@@ -7304,7 +7416,6 @@
                 break))))
       (if (and (!= li nil) (== (-> li m) (-> idx m)))
           (block
-            (pthread_mutex_unlock (aof log_registry_access))
             (set (cof known) 1)
             (return li)))
       (if (== li nil)
@@ -7314,7 +7425,7 @@
             (for ((int64_t t . 0)) (< t LOG_TIERS) ((++ t))
               (set (nth t (-> li pending)) nil))
             ((-> log_registry push_back) li)))
-      (pthread_mutex_unlock (aof log_registry_access))
+      (cast void 0)))
       (log_release_all li)
       (pthread_mutex_lock (aof (-> li access)))
       (set (-> li idx) idx)
@@ -7493,9 +7604,9 @@
                         (set ($ br address) (-> bi address))
                         (set ($ br count) (-> bi count))
                         (($ (-> run blocks) push_back) br)))))
-              (pthread_mutex_lock (aof (-> li access)))
-              (($ (-> li runs) push_back) run)
-              (pthread_mutex_unlock (aof (-> li access)))))))
+              ;; a push refused throws with the lock given back (1.0.4)
+              (letin* ((hold (MutexGuard (aof (-> li access)))))
+                (($ (-> li runs) push_back) run))))))
       ;; the blocks of no kept run
       (for ((size_t b . 0)) (< b (($ ($ ld blocks) size))) ((++ b))
         (let ((LogBlockInfo * bi . #'(aof (nth b ($ ld blocks))))
@@ -7810,16 +7921,6 @@
       (($ io write_std_long) (cast int64_t ($ this current))))
     (override) (method unpack ((binarystream & io)) (out void)
       (($ io read_std_long) ($ this current))))
-
-  ;; a lock the way the original holds its _guard: RAII, so a refusal
-  ;; thrown from under it still lets the next caller in
-  (struct MutexGuard
-    (member pthread_mutex_t * mtx)
-    (ctor ((pthread_mutex_t * mx))
-      (init (mtx mx))
-      (pthread_mutex_lock ($ this mtx)))
-    (dtor ()
-      (pthread_mutex_unlock ($ this mtx))))
 
   (struct Sequence
     (member Memory * m)
