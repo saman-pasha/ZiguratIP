@@ -110,6 +110,25 @@ void online_delete (Memory * m, BaseTable * obj);
 void read_row (Memory * m, BaseTable * obj);
 size_t truncate_key (Memory * m, const uint8_t * hash_key);
 
+// TRUNCATE, whole: the dead rows of the table under TABLE_KEY freed and its
+// indexes rebuilt over the rest, in one hold of the streams guard and beside
+// whoever else is at work (mvccs-lib.cicili, "TRUNCATE BESIDE OTHER
+// SESSIONS"). INDEXES names each of the table's indexes with trunc_index;
+// REMAP reads the row at P and calls its map(), whose bt_map and
+// bt_map_multi file the keys instead of mapping them. Both are handed the
+// Memory. Nothing of it is staged: it stands when it returns. truncate_key
+// alone frees the rows and leaves the indexes to the caller, with nobody
+// else on the store.
+size_t truncate_table (Memory * m, const uint8_t * table_key,
+                       void (*indexes) (void *),
+                       void (*remap) (void *, Pointer *));
+void trunc_index (BTreeIndex * idx);
+// the same with no row freed: indexes a store meets for the first time.
+// Answers how many live rows share a UNIQUE key with another.
+int64_t rebuild_indexes (Memory * m, const uint8_t * table_key,
+                         void (*indexes) (void *),
+                         void (*remap) (void *, Pointer *));
+
 // the guarded cursor: visibility judged inside, streams handled inside,
 // the callback handed each visible row's pointer
 void engine_cursor (Memory * m, const uint8_t * hash_key, void * ctx,

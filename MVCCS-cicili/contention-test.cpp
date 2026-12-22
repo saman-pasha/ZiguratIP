@@ -188,11 +188,9 @@ void Part::unmap(void*)
 void Part::truncate_indexes()
 {
   Part::attach_indexes();
-  Memory* m = ::globals_memory();
-  bt_drop_storage(&Part::IDX_PART_ID.bt, m);
-  bt_drop_storage(&Part::IDX_PART_KIND.bt, m);
-  bt_drop_storage(&Part::IDX_PART_KIND_WEIGHT.bt, m);
-  Globals::memory()->cursor<Part>([] (Part& r) -> bool { r.map(nullptr); return true; });
+  trunc_index(&Part::IDX_PART_ID.bt);
+  trunc_index(&Part::IDX_PART_KIND.bt);
+  trunc_index(&Part::IDX_PART_KIND_WEIGHT.bt);
 }
 int64_t Part::pack_size()
 {

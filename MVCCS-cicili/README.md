@@ -74,7 +74,7 @@ strictly-increasing version clock; `Pointer`/`Control`; the allocator
 `Statement`; the transaction (context list, SERIALIZABLE semaphore,
 bounded waits); commit's three-sync intention ordering; rollback,
 partial rollback, and the recovery walk; `_check_lock`; visibility at
-all five isolation levels including SNAPSHOT's version-chain walk; the
+all five isolation levels; the
 full page-scan cursor with the repeatable-read retry; ISUD online and
 offline; `_dead_pointers` and TRUNCATE.
 
@@ -291,9 +291,7 @@ early — it cannot land on the wrong row. Where the walk ends still goes
 through `visible` under the caller's own isolation level, and because
 stamps are written only at commit, the walk cannot overshoot onto
 another transaction's staged version: the newest stamped version is the
-newest committed one. Under SNAPSHOT the two directions compose — the
-stamps carry a reader forward to the newest, `reference_address` carries
-it back to the version alive at its snapshot.
+newest committed one.
 
 Both engines carry the change — this one and the C++ twin the server
 links — with the same guards, and the smoke tests walk eight stamps from
@@ -1339,14 +1337,13 @@ design; in short:
 * **An entry is `(key, row address)` and says nothing about the row's
   life.** The tree's values are their rows' transactional twins; a log
   entry is written once, at the commit or earlier, and the ROW answers
-  the visibility question when a cursor reaches it (`visible()` itself,
-  or at SNAPSHOT the version's own lifetime, because an entry can name an
-  old version under its old key). That is sound because a row version
+  the visibility question when a cursor reaches it (`visible()`). That is
+  sound because a row version
   never changes its columns -- an update writes a new version at a new
-  address -- and a row is never reclaimed except by TRUNCATE, which now
-  drops a table's log indexes, durably, before it frees a row
-  (`log_table_truncated`) and has them rebuilt after, as it always rebuilt
-  a tree. A delete, and an update's old version, write nothing at all.
+  address -- and a row is never reclaimed except by TRUNCATE, which frees
+  it only once a run that does not name it has replaced, durably, every
+  run of the log. A delete, and an update's old version, write nothing at
+  all.
 * **On disk**, records of the index's own key: one META, and for each run
   its blocks (half a page of sorted pairs each) and then its head, written
   last, so a run whose head is on disk is whole. A merge's head names the
@@ -1907,6 +1904,125 @@ to a build busy writing to stderr, not to the build that ships. The shape is
 the finding; the absolute numbers are inflated. `warn` showed 7 386 waits and
 2 893 holds over a millisecond in the same suite, at two orders of magnitude
 fewer lines, and is what to ask when the numbers themselves matter.
+
+## TRUNCATE beside other sessions (1.0.5)
+
+A `TRUNCATE` frees a table's dead rows and rebuilds its indexes, because the
+table is then at its smallest. Through 1.0.4 it did so in steps, with the
+streams guard given back between them, and the rebuilt entries were the
+truncating transaction's own writes. Alone on the store that was right. Beside
+anybody else it was wrong six ways, each reproduced on 1.0.4 first:
+
+| | what happened |
+|---|---|
+| a reader beside it | every read through an index found nothing until the truncating transaction committed (346 of 356 beside one `cocolog vacuum`) |
+| rolled back, or its client gone | every index of the table was empty, for good |
+| a row another transaction had inserted and not committed | in none of the indexes, once it was |
+| a row another transaction was deleting | still answered by the tree indexes, after the delete's commit |
+| a cursor part way through an index | threw `hexmap ends inside the chunk`, or ended early and said nothing |
+| a row that died after another session's snapshot or statement began | taken from under it |
+
+`mvccs-lib.cicili`, "TRUNCATE BESIDE OTHER SESSIONS", has the design; in short:
+
+* **One hold of the exclusive guard**, so everybody else meets the table as it
+  was or as it is, and waits in between.
+* **The rows are read by their records**, not by what the truncating
+  transaction may see. A settled row's entry is settled too, born when its row
+  was. A row in some transaction's hands has an entry THE ROW JUDGES (the
+  offline-lock bits of the entry's control, which nothing else sets), right
+  whichever way that transaction ends.
+* **Each index is built beside itself** on fresh pages, whole and bottom up from
+  its sorted keys, and moved over with one write. The pages it left wait until
+  no cursor that began before the move is open (`doomed_release`), and the dead
+  rows are freed last.
+* **Who is reading is listed** (`OpenRead`): statements, `SNAPSHOT`
+  transactions, and writers asleep over a lock. A version that died after the
+  earliest of them began is kept.
+* **Nothing of it is staged**, so a rollback undoes none of it, and a refusal of
+  memory on the way gives back what was built.
+
+It is also faster, because everybody waits for it: 100 000 rows with four
+indexes take 0.25-0.39 s, where they took 1.08-1.49, and 100 000 dead rows side
+by side 0.05 s, where they took 3.7. Neighbours go back as one span: freed a row
+at a time, each is written into the free run beside it, which has to be walked
+to be found, and a page of dead rows costs the square of its rows. The time
+grows with the table: 400 000 rows, half of them dead, take 1.6 s.
+
+`vacuum-check.cpp` holds it, 135 checks on each of three stores (mapped, file,
+every index a tree) and a hundred kills. Twenty-three of its rules were taken
+out one at a time, and the test goes red without twenty-one of them. The other
+two are kept on other grounds. The guard goes back only to sleep (`check_lock`) because
+four writers' updates cost 26 % more when it does not; an unmap's remembered
+place is asked whether its index moved (`tl_unmap_marks`) by reasoning alone,
+the coincidence that would show it being the allocator's to make.
+
+### What the work on it turned up in 1.0.4, and what became of it
+
+Fixed, each with a section of `vacuum-check.cpp`:
+
+* **An `UPDATE` whose row was deleted while it waited for it** left the chunk of
+  its new version behind, its data chunks marked and its control chunks not.
+  Every walk of the page took that for a control block and swallowed the next
+  record: the next row put there was in no scan (10 rounds of 10), and the next
+  `TRUNCATE`, whose rebuild is such a walk, took it out of every index. A writer
+  now has the row before it makes anything for it (`row_taken`), and a walk
+  steps over a chunk that begins no record, so a store such an update damaged
+  reads whole again.
+* **A scan at `SNAPSHOT`** went back from a row's newest version along
+  `reference_address`. It threw once a row had been updated, vacuumed and then
+  deleted; and it met a row twice beside an update that was rolled back, or one
+  committed while the scan was part way. Each version is now judged by its own
+  lifetime (`snapshot_sees`).
+* **At `REPEATABLE READ` and `SERIALIZABLE` a read takes locks**, and the look
+  for a duplicate `UNIQUE` key reads. It slept over somebody else's lock from
+  inside the tree's descent, and then wrote the node it had in hand over what
+  others had made of it. The look is made first, from the root, until it is made
+  without a sleep (`bt_map_wanted`).
+* **A log index refused memory.** A run whose head was on the disk and which
+  there was no memory to list was kept by the next open beside whatever had
+  replaced it, and answered rows by keys they never had. A merge refused in the
+  middle went on without the entry it had in hand, and left the index short of
+  rows (or the process crashed). Both are given up instead.
+* A commit whose transaction had updated many rows freed the records of its
+  small runs in an order that made every free search a long list: 1 054 us a row
+  at 8 000 rows, 107 now.
+
+Not fixed, and none of them needs a `TRUNCATE`:
+
+* **Two sessions that update one row at the same time fork it**, at every level
+  below `SERIALIZABLE`. The second waits for the first and then stages its new
+  version over the version the first superseded, so both new versions are live:
+  two threads, 50 updates each of one row, ended with 16 live versions of it (on
+  1.0.4 the count ran away). A table with a `UNIQUE` index refuses the second
+  with `unique key` instead. What the second should do -- be refused, do
+  nothing, or be made again over the new version -- is a decision, not a repair.
+* **A range read through a tree index beside a writer that splits the node it
+  stands in** ends early: `doc/concurrency.md`, "What is still true and worth
+  knowing".
+* **What a kill in a write leaves.** A process killed (`SIGKILL`) in the middle
+  of a write can leave an index off its table: 25 stores of 1 500 on 1.0.4 and
+  26 of 1 500 here. There are two ways to it. A control's hexmap bytes and its
+  stamps are written one after another (`dump_control`), so a kill between them
+  leaves a dead row with no time of death, which `alive_at` reads as alive: the
+  index holds 601 rows of 600. And a key put in a tree is several records
+  written in place: cut in the middle, the index is short, 598 rows of 600, and
+  once 500. The first goes when the three bytes are one write and a death with
+  no stamp is a death (none in 900 kills, tried in a copy); the second would
+  want the tree's writes to be redone at the open. Kills in a `TRUNCATE` broke
+  none of 2 500, and a `TRUNCATE` of the table, which builds its indexes from its
+  rows, put right each of the 21 it was tried on.
+* **A commit killed before it returned is unseen for a moment.** A burst of
+  stamps runs a few milliseconds ahead of the wall clock, so a commit waits for
+  the clock before it returns (`clock_settle`). A process killed there does not,
+  and the next one reads the store as it was before that commit until the clock
+  has caught up. A reader is told nothing false: nobody had been told of the
+  commit. A writer that starts in that moment supersedes rows that are already
+  dead and leaves both new versions alive: 7 of 1 720 rounds of a cocolog
+  consult killed about its commit and followed at once by another, on 1.0.4 and
+  here alike. Waiting before the commit takes its stamp, and not after its rows
+  are written, would end it: a killed writer's commit was unseen by the next
+  process 30 times in 150, and in a copy that waits first none in 600. The wait
+  is then paid while the transaction still holds its rows.
 
 ## Build and run
 

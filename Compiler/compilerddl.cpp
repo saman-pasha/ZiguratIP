@@ -525,17 +525,16 @@ namespace Zigurat
       emit_keys(index, "bt_unmap");
     impl << '}' << std::endl;
 
-    // a truncate is the one moment the table is at its smallest: drop
-    // every index's storage wholesale, then one scan re-maps the
-    // survivors into fresh trees
+    // a truncate is the one moment the table is at its smallest: every
+    // index is rebuilt over the survivors. The table names its indexes and
+    // the engine does the rest, in the one hold it frees the rows in
+    // (truncate_table, through Memory::truncate<T>())
     impl << "void " << name << "::truncate_indexes()" << std::endl;
     impl << '{' << std::endl;
     if (!indexes.empty()) {
       impl << TAB1 << name << "::attach_indexes();" << std::endl;
-      impl << TAB1 << "Memory* m = ::globals_memory();" << std::endl;
       for (const index_desc_t& index : indexes)
-	impl << TAB1 << "bt_drop_storage(&" << name << "::" << std::get<3>(index) << ".bt, m);" << std::endl;
-      impl << TAB1 << "Globals::memory()->cursor<" << name << ">([] (" << name << "& r) -> bool { r.map(nullptr); return true; });" << std::endl;
+	impl << TAB1 << "trunc_index(&" << name << "::" << std::get<3>(index) << ".bt);" << std::endl;
     }
     impl << '}' << std::endl;
 

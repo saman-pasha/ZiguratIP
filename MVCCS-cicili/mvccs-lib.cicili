@@ -153,6 +153,12 @@
     (var const uint8_t DATA_STANDALONE_CHUNK . 192)
     (var const uint8_t CONTROL_CHUNK . 176)
     (var const uint8_t CONTROL_STANDALONE_CHUNK . 240)
+    ;; A RECORD BEGINS WITH A CONTROL CHUNK, allocated and control both, and
+    ;; a walk that stands on anything else steps over it (1.0.5). A free
+    ;; chunk is the common case; a DATA chunk there is what an update whose
+    ;; row was gone left behind through 1.0.4 (online_update), and taking it
+    ;; for a control block swallowed the record after it.
+    (var const uint8_t RECORD_BEGINS . 160)
 
     (var const uint8_t MAX_CURSOR_COUNT . 16)
     (var int lock_wait_timeout_ms . 10000)
@@ -178,6 +184,12 @@
     ;; The engine-internal hash keys, byte for byte the ones in memory.cpp.
     (var uint8_t FREE_HASHKEY [20]
          . '{ 180 244 146 224 9 24 213 160 47 17 250 182 7 67 179 136 24 251 20 152 })
+    ;; where the pages an index was rebuilt off wait for the last cursor on
+    ;; them -- in memory alone: on the disk such a page keeps its index's
+    ;; key, and the index's next rebuild takes it back with the rest
+    ;; (SHA-1 of "__DOOMED__")
+    (var uint8_t DOOMED_HASHKEY [20]
+         . '{ 7 102 33 227 102 81 157 240 108 152 130 73 185 202 64 109 127 57 176 196 })
     (var uint8_t TRANSACTIONS_HASHKEY [20]
          . '{ 249 41 16 85 114 106 86 121 50 152 173 159 116 212 167 172 100 237 62 14 })
 
@@ -370,6 +382,128 @@
           (set now (mvccs_wall_micros)))))
 
     ;; ----------------------------------------------------------------
+    ;; WHO IS READING, AND SINCE WHEN (1.0.5).
+    ;;
+    ;; A cursor gives the streams guard back around every callback, and a
+    ;; writer waiting for a row's lock gives it back while it sleeps. In
+    ;; those moments the thread holds addresses -- the next link of an
+    ;; index's chain, the row it was handed -- and nothing in the store
+    ;; said so, while TRUNCATE is the one operation that takes a record
+    ;; away from under an address. So each of them is LISTED here with the
+    ;; moment it began, and TRUNCATE asks two questions of the list:
+    ;;
+    ;;   reclaim_horizon   the earliest moment anybody reads the store as
+    ;;                     of. A row that died after it may still be read,
+    ;;                     so it is kept for a later TRUNCATE.
+    ;;   statements_since  the earliest moment an open cursor (or a wait)
+    ;;                     began. A page an index was moved off at an
+    ;;                     earlier moment is read by nobody now.
+    ;;
+    ;; A SNAPSHOT transaction reads as of its start until it ends, so it is
+    ;; listed for as long as it is open, in a list of its own: it needs old
+    ;; rows, and never an old index page once its statement is over.
+    ;;
+    ;; THE MOMENT IS DRAWN AND LISTED UNDER ONE LOCK, the clock's. Drawn
+    ;; first and listed after, a TRUNCATE in between would take a row that
+    ;; died just after the moment drawn, and the statement would find
+    ;; neither it nor the version that replaced it.
+    ;; ----------------------------------------------------------------
+    (struct OpenRead
+      (member int64_t since)            ;; 0 while it is not listed
+      (member OpenRead * next)
+      (member OpenRead * prev))
+
+    (var OpenRead * open_statements . nil)
+    (var OpenRead * open_snapshots . nil)
+
+    ;; R at the head of LIST, reading since AT -- caller holds clock_access
+    (func read_link ((OpenRead ** list) (OpenRead * r) (int64_t at)) (out void)
+      (set (-> r since) at)
+      (set (-> r prev) nil)
+      (set (-> r next) (cof list))
+      (if (!= (-> r next) nil) (set (-> (-> r next) prev) r))
+      (set (cof list) r))
+
+    (func read_unlink ((OpenRead ** list) (OpenRead * r)) (out void)
+      (if (== (-> r since) 0) (return))
+      (if (== (-> r prev) nil)
+          (set (cof list) (-> r next))
+        (set (-> (-> r prev) next) (-> r next)))
+      (if (!= (-> r next) nil) (set (-> (-> r next) prev) (-> r prev)))
+      (set (-> r since) 0))
+
+    ;; a statement or a wait begins now: version_time's draw, and R listed
+    ;; under it before the lock goes
+    (func statement_open ((OpenRead * r)) (out time_t)
+      (pthread_mutex_lock (aof clock_access))
+      (let ((int64_t now . #'(mvccs_wall_micros))
+            (int64_t next . 0))
+        (set next (? (> now clock_last) now (+ clock_last 1)))
+        (set clock_last next)
+        (read_link (aof open_statements) r next)
+        (pthread_mutex_unlock (aof clock_access))
+        (return (cast time_t next))))
+
+    (func statement_close ((OpenRead * r)) (out void)
+      (pthread_mutex_lock (aof clock_access))
+      (read_unlink (aof open_statements) r)
+      (pthread_mutex_unlock (aof clock_access)))
+
+    ;; a SNAPSHOT transaction's reads, as of AT; 0 ends them
+    (func snapshot_list ((OpenRead * r) (int64_t at)) (out void)
+      (pthread_mutex_lock (aof clock_access))
+      (read_unlink (aof open_snapshots) r)
+      (if (!= at 0) (read_link (aof open_snapshots) r at))
+      (pthread_mutex_unlock (aof clock_access)))
+
+    (var const int64_t NOBODY_READS . 9223372036854775807)
+
+    (func read_list_since ((const OpenRead * r) (int64_t least)) (out int64_t)
+      (while (!= r nil)
+        (if (< (-> r since) least) (set least (-> r since)))
+        (set r (-> r next)))
+      (return least))
+
+    (func statements_since () (out int64_t)
+      (pthread_mutex_lock (aof clock_access))
+      (let ((int64_t least . #'(read_list_since open_statements NOBODY_READS)))
+        (pthread_mutex_unlock (aof clock_access))
+        (return least)))
+
+    ;; what TRUNCATEs have taken, up to when: a version that died at or
+    ;; before this moment may be gone
+    (var int64_t reclaimed_to . 0)
+
+    ;; the moment a TRUNCATE may reclaim up to, NOBODY_READS for every row
+    ;; settled dead. It is written down under the same lock: a snapshot is
+    ;; either listed before this is asked, and counted, or listed after it,
+    ;; and then sees what may be gone (snapshot_mark).
+    (func reclaim_horizon () (out int64_t)
+      (pthread_mutex_lock (aof clock_access))
+      (let ((int64_t least . #'(read_list_since open_snapshots
+                                 (read_list_since open_statements NOBODY_READS)))
+            (int64_t now . #'(mvccs_wall_micros))
+            (int64_t upto . 0))
+        (set clock_last (? (> now clock_last) now (+ clock_last 1)))
+        (set upto (? (== least NOBODY_READS) clock_last least))
+        (if (> upto reclaimed_to) (set reclaimed_to upto))
+        (pthread_mutex_unlock (aof clock_access))
+        (return least)))
+
+    ;; a wait's own entry, listed at the first moment it gives the guard
+    ;; back and gone however it leaves -- see check_lock
+    (struct WaitMark
+      (member OpenRead open_)
+      (method begin () (out void)
+        (if (== ($ ($ this open_) since) 0)
+            (cast void (statement_open (aof ($ this open_))))))
+      (ctor ()
+        (set ($ ($ this open_) since) 0))
+      (dtor ()
+        (if (!= ($ ($ this open_) since) 0)
+            (statement_close (aof ($ this open_))))))
+
+    ;; ----------------------------------------------------------------
     ;; Layout arithmetic -- the _pointer_* helpers. Integer arithmetic
     ;; instead of floor/ceil over doubles: exact for every non-negative
     ;; size, and honest about being integer work.
@@ -542,7 +676,9 @@
     (member IsolationLevel isolation_level)
     (member int64_t auto_commit)
     (member TxnEntry * ctx_head)
-    (member TxnEntry * ctx_tail))
+    (member TxnEntry * ctx_tail)
+    ;; its entry among the open reads while it is open at SNAPSHOT
+    (member OpenRead snapshot))
 
   (thread-local) (var Transaction * tl_txn . nil)
 
@@ -781,6 +917,26 @@
   (var pthread_cond_t serialize_cv . PTHREAD_COND_INITIALIZER)
   (var size_t serialize_counter . 0)
 
+  ;; T listed among the open reads exactly while it is open at SNAPSHOT.
+  ;; A SNAPSHOT ASKED FOR AFTER ITS MOMENT WAS RECLAIMED BEGINS WHERE IT IS
+  ;; ASKED: the level can be set long after the transaction began, and a
+  ;; TRUNCATE in between owed this transaction nothing -- it was not
+  ;; reading at SNAPSHOT -- so rows of its first moment may be gone. Read
+  ;; as of that moment it would miss them and say nothing.
+  (func snapshot_mark ((Transaction * t)) (out void)
+    (if (or (!= (-> t isolation_level) SNAPSHOT)
+            (== ($ (-> t pointer) hash_key) nil))
+        (block
+          (if (!= ($ (-> t snapshot) since) 0)
+              (snapshot_list (aof (-> t snapshot)) 0))
+          (return)))
+    (snapshot_list (aof (-> t snapshot)) (cast int64_t (-> t init_time)))
+    ;; asked once it is listed, so no TRUNCATE after this can move it
+    (if (< (cast int64_t (-> t init_time)) reclaimed_to)
+        (block
+          (set (-> t init_time) (version_time))
+          (snapshot_list (aof (-> t snapshot)) (cast int64_t (-> t init_time))))))
+
   (func set_isolation_level ((Transaction * t) (IsolationLevel iso_lvl)) (out void)
     (if (== (-> t isolation_level) iso_lvl) (return))
 
@@ -811,6 +967,7 @@
 
       (set (-> t isolation_level) iso_lvl)
       (pthread_mutex_unlock (aof serialize_access))
+      (snapshot_mark t)
       (if was_serializable (pthread_cond_signal (aof serialize_cv)))))
 
   (func transaction_reset ((Transaction * t)) (out void)
@@ -821,7 +978,9 @@
     (set (-> t query_id) 0)
     ;; the connection's settings, not the last transaction's
     (set (-> t auto_commit) (cast int64_t g_default_autocommit))
-    (set_isolation_level t default_isolation_level))
+    (set_isolation_level t default_isolation_level)
+    ;; over, or begun afresh: its snapshot with it
+    (snapshot_mark t))
 
   (func txn () (out Transaction *)
     (if (== tl_txn nil)
@@ -869,7 +1028,14 @@
     (member binarystream * watcher)
     ;; the B-tree record cache -- a BTCache, opaque here because the tree's
     ;; records are defined after Memory; see "The B-tree record cache"
-    (member void * bt_cache))
+    (member void * bt_cache)
+    ;; how many times a page has changed hands (page_rekey): a walk whose
+    ;; snapshot of its pages is older asks each page whose it is
+    (member int64_t page_moves)
+    ;; when an index was last moved off the pages that wait under
+    ;; DOOMED_HASHKEY, 0 when none waits -- see "TRUNCATE BESIDE OTHER
+    ;; SESSIONS"
+    (member int64_t doomed_at))
 
   ;; the cache's hooks into the memory tier, defined with the tree below
   (decl) (func bt_cache_new () (out void *))
@@ -1279,9 +1445,13 @@
   ;; global lock, which is the whole of what it buys and is worth having.
   (struct Statement
     (member bool mine_)
+    ;; its entry among the open reads: a TRUNCATE keeps what it may still
+    ;; read, a row or a page an index was moved off
+    (member OpenRead open_)
 
     (ctor ((Memory * mem))
       (init (mine_ #f))
+      (set ($ ($ this open_) since) 0)
       (if (and (!= mem nil) (-> mem initialized))
           (if (and (!= tl_txn nil) (== (-> tl_txn query_time) (cast time_t 0)))
               (block
@@ -1308,11 +1478,12 @@
                                         (bitand (cast size_t (pthread_self)) 65535)
                                         (cast llong w) (cast llong c)))))
                   (set (-> tl_txn query_id) (cast int64_t (>> drawn 1))))
-                (set (-> tl_txn query_time) (version_time))))))
+                (set (-> tl_txn query_time) (statement_open (aof ($ this open_))))))))
 
     (dtor ()
       (if ($ this mine_)
           (block
+            (statement_close (aof ($ this open_)))
             (set (-> tl_txn query_id) 0)
             (set (-> tl_txn query_time) (cast time_t 0))))))
 
@@ -1470,6 +1641,24 @@
         (set count (+ count 1))
         (if (== (bitand hex_byte 64) 64) break))   ;; standalone: run ends here
       (return count)))
+
+  ;; how many data chunks stand at ADDRESS with no control block before
+  ;; them: to the one that ends a record, or to anything that is no data
+  (func stray_data_count ((Memory * m) (int64_t address) (int64_t end_address)) (out int64_t)
+    (let ((uint8_t hex_byte . 0)
+          (int64_t count . 0))
+      ((-> (-> m hexmap_io) seekg) (addr_hexmap address) std::ios::beg)
+      (while (< (+ address (* count CHUNK_SIZE)) end_address)
+        ((-> (-> m hexmap_io) read_std_ubyte) hex_byte)
+        (if (not ((-> (-> m hexmap_io) good)))
+            (block
+              ((-> (-> m hexmap_io) clear))
+              break))
+        (if (!= (bitand hex_byte RECORD_BEGINS) 128) break)
+        (set count (+ count 1))
+        (if (== (bitand hex_byte 64) 64) break))
+      ;; its caller saw one there
+      (return (? (< count 1) 1 count))))
 
   ;; a Pointer read back from the hexmap chain at ADDRESS -- _pointer
   ;;
@@ -1671,6 +1860,7 @@
   ;; a page changes hands -- out of its old key's chain and into the new
   ;; one, the entry itself staying where it is in the whole-store list
   (func page_rekey ((Memory * m) (PageEntry * e) (const uint8_t * key)) (out void)
+    (set (-> m page_moves) (+ (-> m page_moves) 1))
     (page_bucket_unlink m e)
     (set (-> e key) (intern_key key))
     (page_bucket_link m e))
@@ -1960,6 +2150,13 @@
   ;; as one: both before the boundary, or both after it. Zero means now.
   (thread-local) (var time_t tl_push_at . 0)
 
+  ;; HOW MANY TIMES INDEXES WERE MOVED to fresh pages by a rebuild, and what
+  ;; the count was when the row this thread has in hand was written whole,
+  ;; -1 with none in hand: see RowScope, and "an index moved to fresh pages,
+  ;; and who must know". Written under the exclusive guard, read under it.
+  (var int64_t g_index_swaps . 0)
+  (thread-local) (var int64_t tl_row_swaps . -1)
+
   ;; set by online_insert / online_update around a row's map(): an index
   ;; entry made under it queues for the commit instead of mapping now
   (thread-local) (var int tl_defer_maps . 0)
@@ -1993,6 +2190,7 @@
   ;; made safe to free, a table's TRUNCATE drops its log indexes before a
   ;; row is freed, and a store opened afresh forgets the last one's logs
   (decl) (func log_after_sync ((Memory * m)) (out void))
+  (decl) (func doomed_release ((Memory * m)) (out void))
   (decl) (func log_table_truncated ((Memory * m) (const uint8_t * table_key)) (out int))
   (decl) (func log_forget_memory ((Memory * m)) (out void))
 
@@ -2123,7 +2321,8 @@
           (set (-> tl_txn pointer) (pointer_null))
           (set (-> tl_txn isolation_level) READ_COMMITTED)
           (set (-> tl_txn ctx_head) nil)
-          (set (-> tl_txn ctx_tail) nil)))
+          (set (-> tl_txn ctx_tail) nil)
+          (set ($ (-> tl_txn snapshot) since) 0)))
     ;; A FRESH ID PER FRESH BEGIN, not per begin: a begin on a thread
     ;; whose transaction is STILL OPEN continues that transaction -- the
     ;; server begins once per request while a turn's transaction spans
@@ -2161,7 +2360,9 @@
         (set ($ control offline_state) ROW_INSERTED)
         (dump_control m (aof (-> tl_txn pointer)) (aof control)))
       (full_hexmap m (aof (-> tl_txn pointer)))
-      (write_transaction m (-> tl_txn id) (cast time_t 0))))
+      (write_transaction m (-> tl_txn id) (cast time_t 0)))
+    ;; open now: a default of SNAPSHOT reads as of this begin
+    (snapshot_mark tl_txn))
 
   ;; A STAGE NEEDS A TRANSACTION. The layer above commits between
   ;; statements and does not always begin before the next one, so the
@@ -2284,6 +2485,9 @@
             ;; that sync made every log run written so far durable, the
             ;; merges' outputs among them: the runs they replace may go
             (log_after_sync m)
+            ;; and the pages an index was moved off, once no cursor that
+            ;; began before the move is open
+            (doomed_release m)
             ;; then the control blocks it licenses
             (let ((TxnEntry * e . #'(-> t ctx_head)))
               (while (!= e nil)
@@ -2453,17 +2657,56 @@
     ;; committed here as of when this read began
     (return (alive_at c (snapshot_time m))))
 
+  ;; the SNAPSHOT reader, asked of ONE version: whether it was the row at
+  ;; the moment the transaction began. It waits for nothing either.
+  ;;
+  ;; EACH VERSION IS JUDGED BY ITS OWN LIFETIME (1.0.5), as a log index's
+  ;; entries always were. A row's versions are records of their own, a scan
+  ;; meets every one, and of them exactly one was alive then. Through 1.0.4
+  ;; a scan passed the superseded ones by and went BACK from the newest,
+  ;; version by version, and that road was wrong three ways: a row deleted
+  ;; before the snapshot, whose older version a TRUNCATE had taken since its
+  ;; update, led to a record that was not there, and the scan threw `the
+  ;; chunk is not an allocated record' (or read what had its place); the
+  ;; version a rollback left dead led back to the live one, which the scan
+  ;; met by itself as well, and the row was read twice; and so was a row
+  ;; updated while the scan was part way, met before the update and led back
+  ;; to after it.
+  (func snapshot_sees ((Memory * m) (const Pointer * p) (Control * c)) (out bool)
+    (load_control m p c)
+    (if (and (> (-> c transaction_id) 0) (== (-> c transaction_id) (-> tl_txn id)))
+        (return (== (-> c online_state) ROW_INSERTED)))
+    (return (alive_at c (-> tl_txn init_time))))
+
+  ;; HOW OFTEN THIS THREAD HAS SLEPT IN check_lock, the streams given back:
+  ;; what was read before a sleep may have changed (bt_map_wanted)
+  (thread-local) (var int64_t tl_lock_sleeps . 0)
+
   ;; the writer's wait -- bounded, streams handed back while sleeping
+  ;;
+  ;; AND ONLY WHILE SLEEPING (1.0.5). Through 1.0.4 every call gave the
+  ;; streams back before it looked at what it had read, a row nobody held
+  ;; included, and took them again on its way out. Its callers stage a write
+  ;; on the answer, so the answer has to be true when they do: in that
+  ;; moment another writer could take the row, and a TRUNCATE could move the
+  ;; index whose entry was being marked, the mark then landing on whatever
+  ;; had the page.
+  ;;
+  ;; A WAIT KEEPS WHAT IT WAITS FOR. It sleeps with P in hand: the row's
+  ;; holder may delete it and commit, and a TRUNCATE then took it from under
+  ;; the wait, which woke on whatever record had its place and staged its
+  ;; write there. Listed among the open reads before the streams go
+  ;; (WaitMark), the row's death is later than the wait's beginning, and
+  ;; TRUNCATE keeps it, and the page an index entry stands on.
   (func check_lock ((Memory * m) (int lock_mask) (const Pointer * p)
                     (Control * c) (Streams * streams)) (out bool)
     (dba_watch1 m "Check Lock" (-> p address))
+    (letin* ((wait (WaitMark)))
     (let ((bool do_read . #t)
           (int waited_ms . 0)
           (bool looping . #t))
       (while looping
         (load_control m p c)
-        (if (!= streams nil) ((-> streams unlock)))
-
         (if (!= (bitand (cast int (-> c online_lock)) lock_mask) 0)
             ;; the pointer is locked
             (if (== (-> c transaction_id) (-> tl_txn id))
@@ -2496,7 +2739,6 @@
                   (if (and (-> m initialized)
                            (not (transaction_live (-> c transaction_id))))
                       (block
-                        (if (!= streams nil) ((-> streams lock)))
                         (dba_watch1 m "Break Stale Lock" (-> p address))
                         (rollback_pointer_apply m p)
                         continue))
@@ -2504,15 +2746,14 @@
                   ;; rather than spin forever
                   (if (and (> lock_wait_timeout_ms 0)
                            (>= waited_ms lock_wait_timeout_ms))
-                      (block
-                        (if (!= streams nil) ((-> streams lock)))
-                        (throw* (MemoryException "lock wait timeout"))))
+                      (throw* (MemoryException "lock wait timeout")))
+                  (($ wait begin))
+                  (set tl_lock_sleeps (+ tl_lock_sleeps 1))
+                  (if (!= streams nil) ((-> streams unlock)))
                   (usleep 10000)
                   (set waited_ms (+ waited_ms 10))
                   (if (!= streams nil) ((-> streams lock))))))
           (set looping #f)))    ;; no lock: proceed
-
-      (if (!= streams nil) ((-> streams lock)))
 
       ;; the wait ended by commit or by rollback; only a landed row is
       ;; readable -- anything else would be a dirty read
@@ -2522,19 +2763,28 @@
                          (and (!= (-> c offline_state) ROW_INSERTED)
                               (!= (-> c offline_state) ROW_UPDATED)))))
           (set do_read #f))
-      (return do_read)))
+      (return do_read))))
+
+  ;; AN INDEX ENTRY ITS ROW JUDGES (1.0.5). A tree's entry is its row's
+  ;; transactional twin: staged with it, settled with it. An index rebuilt
+  ;; while another transaction has a row in hand cannot stage that row's
+  ;; entry for it -- the list of what a transaction settles is its own
+  ;; thread's -- so the entry is written settled, with the OFFLINE LOCK bits
+  ;; of its control, which nothing else sets, saying that the row is to be
+  ;; asked. visible() leaves what it read of them here, for the one walk
+  ;; that asks (bt_walk_values_from); a log index's entries are all judged
+  ;; so, and carry no mark.
+  (thread-local) (var int tl_row_judges . 0)
 
   ;; whether ONE record is visible to the transaction now running -- the
-  ;; index's question. Under SNAPSHOT the pointer may be moved to an older
-  ;; version, exactly as the cursor moves it.
-  (func visible ((Memory * m) (Pointer * p) (Streams * streams)) (out bool)
+  ;; index's question
+  (func visible ((Memory * m) (const Pointer * p) (Streams * streams)) (out bool)
     (let ((uint8_t hex_byte . 0)
           (RowState online_state . ROW_NONE)
           (RowLock online_lock . LOCK_NONE)
           (RowState offline_state . ROW_NONE)
           (Control control)
           (bool is_visible . #f)
-          (bool settled . #f)
           (IsolationLevel level . READ_UNCOMMITTED))
       (control_clear (aof control))
 
@@ -2553,7 +2803,8 @@
         (set online_state (cast RowState (bitand hex_byte 12)))
         (set online_lock (cast RowLock (bitand hex_byte 3)))
         ((-> vhio read_std_ubyte) hex_byte)
-        (set offline_state (cast RowState (bitand hex_byte 12))))
+        (set offline_state (cast RowState (bitand hex_byte 12)))
+        (set tl_row_judges (cast int (bitand hex_byte 3))))
 
       (if (-> m initialized) (set level (-> tl_txn isolation_level)))
 
@@ -2592,43 +2843,8 @@
                                 p (aof control) streams)))))
 
         ((== level SNAPSHOT)
-         ;; follow the version chain back to the version alive at init_time
-         (if (or (and (== offline_state ROW_NONE) (!= online_state ROW_NONE))
-                 (or (== offline_state ROW_INSERTED) (== offline_state ROW_DELETED)))
-             (while (not settled)
-               (load_control m p (aof control))
-
-               (if (and (> ($ control transaction_id) 0)
-                        (== (-> tl_txn id) ($ control transaction_id)))
-                   (block
-                     (set is_visible (== ($ control online_state) ROW_INSERTED))
-                     (set settled #t))
-                 (cond
-                   ((== ($ control offline_state) ROW_NONE)
-                    (set settled #t))
-
-                   ((or (== ($ control offline_state) ROW_INSERTED)
-                        (== ($ control offline_state) ROW_UPDATED))
-                    (if (<= ($ control create_time) (-> tl_txn init_time))
-                        (block (set is_visible #t) (set settled #t))
-                      (if (> ($ control reference_address) -1)
-                          (set (cof p) (pointer_at m (-> p hash_key)
-                                                   ($ control reference_address)))
-                        (set settled #t))))
-
-                   ((== ($ control offline_state) ROW_DELETED)
-                    ;; deleted after my snapshot is visible only if it was
-                    ;; also BORN by then
-                    (if (and (> ($ control modify_time) (-> tl_txn init_time))
-                             (and (!= ($ control create_time) (cast time_t 0))
-                                  (<= ($ control create_time) (-> tl_txn init_time))))
-                        (block (set is_visible #t) (set settled #t))
-                      (if (> ($ control reference_address) -1)
-                          (set (cof p) (pointer_at m (-> p hash_key)
-                                                   ($ control reference_address)))
-                        (set settled #t))))
-
-                   (#t (throw* (MemoryException "invalid row state"))))))))
+         (if (or (!= offline_state ROW_NONE) (!= online_state ROW_NONE))
+             (set is_visible (snapshot_sees m p (aof control)))))
 
         (#t (throw* (MemoryException "invalid isolation level"))))
 
@@ -2657,9 +2873,6 @@
   ;; as a scanned one would -- and because stamps are written only at
   ;; commit, the walk cannot overshoot onto another transaction's staged
   ;; version: the newest STAMPED version is the newest COMMITTED one.
-  ;; Under SNAPSHOT, visible() then walks reference_address BACKWARD
-  ;; from here to the version alive at init_time -- the two directions
-  ;; compose, which is the point of them sharing a chain.
   ;;
   ;; Brent's cycle check, as in bt_walk_values: a torn stamp loop must
   ;; end the walk, not hang the reader.
@@ -2759,6 +2972,19 @@
             ((-> hio clear))
             (throw* (MemoryException "hexmap ends inside the page"))))))
 
+  ;; whether the page at PAGE_ADDRESS is still KEY's, read from its header
+  (func page_is_keyed ((Memory * m) (int64_t page_address) (const uint8_t * key)) (out bool)
+    (let ((uint8_t page_key [20])
+          (binarystream * dio . #'(data_in m)))
+      (if (not ((-> dio good))) ((-> dio clear)))
+      ((-> dio seekg) page_address std::ios::beg)
+      ((-> dio read) (cast (char *) page_key) HASHKEY_SIZE)
+      (if (not ((-> dio good)))
+          (block
+            ((-> dio clear))
+            (return #f)))
+      (return (== 0 (memcmp page_key key (cast size_t HASHKEY_SIZE))))))
+
   (decl) (func cursor_walk ((Memory * m) (const uint8_t * hash_key) (Streams * streams)
                             (void * ctx)
                             (func callback ((void * c) (Pointer * p)) (out bool)))
@@ -2812,7 +3038,15 @@
         (let ((int64_t page_total . 0)
               (int64_t page_cap . 1)
               (const uint8_t ** page_keys . nil)
-              (int64_t * page_addrs . nil))
+              (int64_t * page_addrs . nil)
+              ;; A PAGE OF THE SNAPSHOT CAN CHANGE HANDS IN A WINDOW
+              ;; (1.0.5): a TRUNCATE empties it and another key is given
+              ;; it. Its new records were not born yet when this statement
+              ;; began, so they judged themselves invisible -- all but an
+              ;; index's rebuilt entries, which carry their rows' births.
+              ;; So once any page has moved since the snapshot, each page
+              ;; is asked whose it is before it is read.
+              (int64_t moves . #'(-> m page_moves)))
         ;; the snapshot under the page list's lock, given back by the hold
         ;; however the block leaves (1.0.4)
         (block
@@ -2882,7 +3116,10 @@
                   (int64_t i . PAGEFILE_CONTROL_COUNT)
                   (uint8_t hexbuf [4096])
                   (bool page_stale . #f))
-              (cursor_page_hexmap m page_address hexbuf)
+              (if (and (!= (-> m page_moves) moves)
+                       (not (page_is_keyed m page_address page_hashkey)))
+                  (set i (-> m hbpp))
+                (cursor_page_hexmap m page_address hexbuf))
 
               (while (< i (-> m hbpp))
                 (let ((int64_t hexmap_address . #'(+ (addr_hexmap page_address) i))
@@ -2906,7 +3143,7 @@
                   ;; every vacuum. A record's first chunk always carries the
                   ;; high bit; a free chunk never does. One byte decides.
                   (set hex_byte (nth i hexbuf))
-                  (if (== (bitand hex_byte 128) 0)
+                  (if (!= (bitand hex_byte RECORD_BEGINS) RECORD_BEGINS)
                       (block
                         (set i (+ i 1))
                         continue))
@@ -2934,7 +3171,6 @@
                                   (set pointer_size (+ pointer_size (size_remainder hex_byte)))
                                   (let ((Pointer pointer . #'(pointer_make page_hashkey pointer_address pointer_size))
                                         (bool do_callback . #f)
-                                        (bool break_while . #f)
                                         (IsolationLevel level . READ_UNCOMMITTED))
                                     (if (-> m initialized)
                                         (set level (-> tl_txn isolation_level)))
@@ -2990,36 +3226,8 @@
                                                        (return))))))))
 
                                       ((== level SNAPSHOT)
-                                       (if (or (and (== offline_state ROW_NONE) (!= online_state ROW_NONE))
-                                               (or (== offline_state ROW_INSERTED) (== offline_state ROW_DELETED)))
-                                           (while (not break_while)
-                                             (load_control m (aof pointer) (aof control))
-                                             (if (and (> ($ control transaction_id) 0)
-                                                      (== (-> tl_txn id) ($ control transaction_id)))
-                                                 (block
-                                                   (set do_callback (== ($ control online_state) ROW_INSERTED))
-                                                   (set break_while #t))
-                                               (cond
-                                                 ((== ($ control offline_state) ROW_NONE)
-                                                  (set break_while #t))
-                                                 ((or (== ($ control offline_state) ROW_INSERTED)
-                                                      (== ($ control offline_state) ROW_UPDATED))
-                                                  (if (<= ($ control create_time) (-> tl_txn init_time))
-                                                      (block (set do_callback #t) (set break_while #t))
-                                                    (if (> ($ control reference_address) -1)
-                                                        (set pointer (pointer_at m hash_key ($ control reference_address)))
-                                                      (set break_while #t))))
-                                                 ((== ($ control offline_state) ROW_DELETED)
-                                                  ;; deleted after my snapshot is visible only if
-                                                  ;; it was also BORN by then
-                                                  (if (and (> ($ control modify_time) (-> tl_txn init_time))
-                                                           (and (!= ($ control create_time) (cast time_t 0))
-                                                                (<= ($ control create_time) (-> tl_txn init_time))))
-                                                      (block (set do_callback #t) (set break_while #t))
-                                                    (if (> ($ control reference_address) -1)
-                                                        (set pointer (pointer_at m hash_key ($ control reference_address)))
-                                                      (set break_while #t))))
-                                                 (#t (throw* (MemoryException "invalid row state"))))))))
+                                       (if (or (!= offline_state ROW_NONE) (!= online_state ROW_NONE))
+                                           (set do_callback (snapshot_sees m (aof pointer) (aof control)))))
 
                                       (#t (throw* (MemoryException "invalid isolation level"))))
 
@@ -3052,7 +3260,10 @@
                                           (set page_stale #t)))
                                     (if (and page_stale (< i (-> m hbpp)))
                                         (block
-                                          (cursor_page_hexmap m page_address hexbuf)
+                                          (if (and (!= (-> m page_moves) moves)
+                                                   (not (page_is_keyed m page_address page_hashkey)))
+                                              (set i (-> m hbpp))
+                                            (cursor_page_hexmap m page_address hexbuf))
                                           (set page_stale #f)))))))
                         ;; not the last chunk yet
                         (set pointer_size (+ pointer_size CHUNK_SIZE)))))))
@@ -3136,16 +3347,31 @@
       (set ($ control query_id) (-> tl_txn query_id))
       (dump_control m (aof (-> obj pointer)) (aof control))))
 
-  (func control_update ((Memory * m) (BaseTable * old_obj) (BaseTable * new_obj)
-                        (Streams * streams)) (out void)
+  ;; A WRITER HAS THE ROW BEFORE IT MAKES ANYTHING FOR IT (1.0.5). Answers
+  ;; #f when there is nothing to write to: the row died while this waited for
+  ;; its lock, or an insert of this very statement made it. The answer holds
+  ;; for as long as the caller keeps the streams.
+  ;;
+  ;; Through 1.0.4 an update allocated its new version, and both writes put
+  ;; their pointers in the transaction's list, and only then asked. A row
+  ;; that had died in the wait left the new version's chunk behind, its data
+  ;; chunks marked and its control chunks not; every walk of the page took
+  ;; that data for a control block and swallowed the next record with it, so
+  ;; the next row put there was in no scan. And a wait that ran out left the
+  ;; list naming a row that was never this transaction's.
+  (func row_taken ((Memory * m) (const Pointer * p) (Streams * streams)) (out bool)
     (stage_needs_transaction m)
+    (let ((Control control))
+      (control_clear (aof control))
+      (return (check_lock m (cast int LOCK_EXCLUSIVE) p (aof control) streams))))
+
+  ;; over the control the row has: its birth, and what it was made from,
+  ;; stay as they are until the commit
+  (func control_update ((Memory * m) (BaseTable * old_obj) (BaseTable * new_obj)) (out void)
     (dba_watch1 m "Control Update" ($ (-> old_obj pointer) address))
     (let ((Control control))
       (control_clear (aof control))
-      (if (not (check_lock m (cast int LOCK_EXCLUSIVE) (aof (-> old_obj pointer))
-                           (aof control) streams))
-          (return))
-
+      (load_control m (aof (-> old_obj pointer)) (aof control))
       (set ($ control online_state) ROW_UPDATED)
       (set ($ control online_lock) LOCK_EXCLUSIVE)
       (set ($ control online_time) (version_time))
@@ -3162,20 +3388,31 @@
       (set ($ control reference_address) ($ (-> old_obj pointer) address))
       (dump_control m (aof (-> new_obj pointer)) (aof control))))
 
-  (func control_delete ((Memory * m) (BaseTable * obj) (Streams * streams)) (out void)
-    (stage_needs_transaction m)
+  (func control_delete ((Memory * m) (BaseTable * obj)) (out void)
     (dba_watch1 m "Control Delete" ($ (-> obj pointer) address))
     (let ((Control control))
       (control_clear (aof control))
-      (if (not (check_lock m (cast int LOCK_EXCLUSIVE) (aof (-> obj pointer))
-                           (aof control) streams))
-          (return))
+      (load_control m (aof (-> obj pointer)) (aof control))
       (set ($ control online_state) ROW_DELETED)
       (set ($ control online_lock) LOCK_EXCLUSIVE)
       (set ($ control online_time) (version_time))
       (set ($ control transaction_id) (-> tl_txn id))
       (set ($ control query_id) (-> tl_txn query_id))
       (dump_control m (aof (-> obj pointer)) (aof control))))
+
+  ;; THE ROW IN HAND, from the moment its record is whole until its index
+  ;; entries are: the count of the moves indexes had made by then. A
+  ;; TRUNCATE that runs in between -- the writer asleep over an index entry,
+  ;; the streams given back -- reads the record and gives the row its entry
+  ;; in every index, and the map after it is told so (bt_map).
+  (struct RowScope
+    (member int64_t saved_)
+    (ctor ()
+      (init (saved_ -1))
+      (set ($ this saved_) tl_row_swaps)
+      (set tl_row_swaps g_index_swaps))
+    (dtor ()
+      (set tl_row_swaps ($ this saved_))))
 
   (func online_insert ((Memory * m) (const uint8_t * hash_key) (BaseTable * obj)) (out void)
     ((-> obj prepare))
@@ -3194,22 +3431,29 @@
       ((-> (-> m data_io) seekp) (ptr_data (aof (-> obj pointer))) std::ios::beg)
       ((-> obj pack) (cof (-> m data_io)))
       ;; the row's index entries queue for the commit's bulk map
-      (letin* ((defer (DeferScope (idx_defer_enabled))))
+      (letin* ((row (RowScope))
+               (defer (DeferScope (idx_defer_enabled))))
         ((-> obj map) (cast (void *) m))
         (cast void 0))
       ((-> (-> m hexmap_io) flush))
       ((-> (-> m data_io) flush))
       (cast void 0)))
 
+  ;; a row that is gone is not updated: the new version's pointer is then
+  ;; the old one's
   (func online_update ((Memory * m) (const uint8_t * hash_key)
                        (BaseTable * old_obj) (BaseTable * new_obj)) (out void)
     ((-> new_obj prepare))
     (letin* ((streams (Streams m)))
+      (if (not (row_taken m (aof (-> old_obj pointer)) (aof streams)))
+          (block
+            (set (-> new_obj pointer) (-> old_obj pointer))
+            (return)))
       (set (-> new_obj pointer) (allocate m hash_key ((-> new_obj pack_size))))
       (dba_watch2 m "Online Update" ($ (-> old_obj pointer) address) ($ (-> new_obj pointer) address))
       (transaction_push m (aof (-> old_obj pointer)))
       (transaction_push m (aof (-> new_obj pointer)))
-      (control_update m old_obj new_obj (aof streams))
+      (control_update m old_obj new_obj)
       (full_hexmap m (aof (-> new_obj pointer)))
       ;; a failed read poisons the stream and every write after it no-ops --
       ;; writes clear first, exactly as the read accessors do
@@ -3217,9 +3461,11 @@
           ((-> (-> m data_io) clear)))
       ((-> (-> m data_io) seekp) (ptr_data (aof (-> new_obj pointer))) std::ios::beg)
       ((-> new_obj pack) (cof (-> m data_io)))
-      ((-> old_obj unmap) (cast (void *) m))
-      (letin* ((defer (DeferScope (idx_defer_enabled))))
-        ((-> new_obj map) (cast (void *) m))
+      (letin* ((row (RowScope)))
+        ((-> old_obj unmap) (cast (void *) m))
+        (letin* ((defer (DeferScope (idx_defer_enabled))))
+          ((-> new_obj map) (cast (void *) m))
+          (cast void 0))
         (cast void 0))
       ((-> (-> m hexmap_io) flush))
       ((-> (-> m data_io) flush))
@@ -3228,8 +3474,9 @@
   (func online_delete ((Memory * m) (BaseTable * obj)) (out void)
     (dba_watch1 m "Online Delete" ($ (-> obj pointer) address))
     (letin* ((streams (Streams m)))
+      (if (not (row_taken m (aof (-> obj pointer)) (aof streams))) (return))
       (transaction_push m (aof (-> obj pointer)))
-      (control_delete m obj (aof streams))
+      (control_delete m obj)
       ((-> obj unmap) (cast (void *) m))
       ((-> (-> m hexmap_io) flush))
       ((-> (-> m data_io) flush))
@@ -3294,8 +3541,20 @@
   ;; 512 it had meant a table past 512 pages was reclaimed only that far
   ;; -- a rewrite left its dead rows behind where the vacuum walked no
   ;; further, and the base grew on every pass
+  ;; whether the settled dead record at P had died by HORIZON
+  (func died_by ((Memory * m) (const Pointer * p) (int64_t horizon)) (out bool)
+    (if (== horizon NOBODY_READS) (return #t))
+    (let ((Control c))
+      (control_clear (aof c))
+      (load_control m p (aof c))
+      (return (<= (cast int64_t ($ c modify_time)) horizon))))
+
+  ;; AND A ROW SOMEBODY MAY STILL READ IS NOT DEAD YET (1.0.5): one that
+  ;; died after the earliest open statement or snapshot began stays for a
+  ;; later TRUNCATE (reclaim_horizon).
   (func dead_pointers ((Memory * m) (const uint8_t * hash_key)) (out DeadList *)
     (let ((DeadList * head . nil)
+          (int64_t horizon . #'(reclaim_horizon))
           (uint8_t hex_byte . 0)
           (int64_t page_total . 0)
           (int64_t page_cap . 1)
@@ -3348,7 +3607,7 @@
                 ;; the cursor's: a hole consumed as a control block hid every
                 ;; record behind it from the reclaim too, so the dead rows a
                 ;; hole shadowed were never taken and the base only grew
-                (if (== (bitand hex_byte 128) 0)
+                (if (!= (bitand hex_byte RECORD_BEGINS) RECORD_BEGINS)
                     (block
                       (set i (+ i 1))
                       continue))
@@ -3387,10 +3646,15 @@
                                              (== offline_state ROW_UPDATED))
                                          (and (== online_state ROW_NONE)
                                               (== online_lock LOCK_NONE)))
-                                    (let ((DeadList * d . #'(new* DeadList)))
-                                      (set (-> d ptr) (pointer_make page_hashkey pointer_address pointer_size))
-                                      (set (-> d next) head)
-                                      (set head d))))))
+                                    (let ((Pointer dp . #'(pointer_make page_hashkey pointer_address pointer_size)))
+                                      ;; the control read moves the hexmap's
+                                      ;; position, and the next record seeks
+                                      ;; to its own
+                                      (if (died_by m (aof dp) horizon)
+                                          (let ((DeadList * d . #'(new* DeadList)))
+                                            (set (-> d ptr) dp)
+                                            (set (-> d next) head)
+                                            (set head d))))))))
                       (set pointer_size (+ pointer_size CHUNK_SIZE)))))))
             (set page_n (+ page_n 1)))))
       (free (cast (void *) page_keys))
@@ -3602,18 +3866,27 @@
               ;; of step and rolling back live rows. A record's first chunk
               ;; is a control chunk and always carries the high bit; a free
               ;; chunk never does. One byte decides.
-              (let ((int64_t j . #'(/ (- begin_address (-> e address)) CHUNK_SIZE)))
+              (let ((int64_t j . #'(/ (- begin_address (-> e address)) CHUNK_SIZE))
+                    (uint8_t head_byte . 0))
                 (if (< j havail)
-                    (set is_data (== (bitand (nth j hbuf) 128) 128))
-                  (let ((uint8_t head_byte . 0)
-                        (binarystream * hio . #'(hex_in m)))
+                    (set head_byte (nth j hbuf))
+                  (let ((binarystream * hio . #'(hex_in m)))
                     ((-> hio seekg) (addr_hexmap begin_address) std::ios::beg)
                     ((-> hio read_std_ubyte) head_byte)
                     (if (not ((-> hio good)))
                         (block
                           ((-> hio clear))
-                          break))
-                    (set is_data (== (bitand head_byte 128) 128))))
+                          break))))
+                ;; DATA WHERE A RECORD SHOULD BEGIN IS NOBODY'S (1.0.5): what
+                ;; an update whose row was gone left through 1.0.4 (see
+                ;; RECORD_BEGINS). Free again from here on.
+                (if (== (bitand head_byte RECORD_BEGINS) 128)
+                    (let ((int64_t stray . #'(stray_data_count m begin_address end_address)))
+                      (free_hexmap m (addr_hexmap begin_address) stray)
+                      (free_list_insert m (-> e key) begin_address (* stray CHUNK_SIZE))
+                      (set begin_address (+ begin_address (* stray CHUNK_SIZE)))
+                      continue))
+                (set is_data (== (bitand head_byte 128) 128))
               (let ((Pointer pointer . #'(pointer_null)))
                 (if is_data
                     (if (not (pointer_at_state_slice hbuf havail j (-> e key) begin_address
@@ -3745,6 +4018,9 @@
     ;; refuses the open, so free_pointer's rekey allocates nothing -- a
     ;; commit's frees after its intention among them (1.0.4)
     (intern_key FREE_HASHKEY)
+    (intern_key DOOMED_HASHKEY)
+    (set (-> m page_moves) 0)
+    (set (-> m doomed_at) 0)
     (set (nth 0 (-> m rd_hex_path)) (cast char 0))
     (set (nth 0 (-> m rd_data_path)) (cast char 0))
     ;; writer-preferring where the platform offers it: eight pollers
@@ -4430,10 +4706,21 @@
 
   (func bt_delete_value ((BTreeIndex * idx) (BTValue * v)) (out void)
     (let ((Memory * m . #'(-> idx m)))
+      (if (not (row_taken m (aof (-> v pointer)) (cast (Streams *) tl_streams_held)))
+          (return))
       (transaction_push m (aof (-> v pointer)))
-      (control_delete m (cast (BaseTable *) v) (cast (Streams *) tl_streams_held))
+      (control_delete m (cast (BaseTable *) v))
       ((-> (-> m hexmap_io) flush))
       ((-> (-> m data_io) flush))))
+
+  ;; whether the row at ADDRESS may be seen: what an entry the row judges
+  ;; asks (tl_row_judges), as every entry of a log index does
+  (decl) (func log_row_visible ((Memory * m) (Pointer * p) (Streams * streams)) (out bool))
+  (func bt_row_visible ((BTreeIndex * idx) (int64_t address)) (out bool)
+    (let ((Memory * m . #'(-> idx m)))
+      (if (not (chain_resolves m address)) (return #f))
+      (let ((Pointer row . #'(pointer_at m (-> idx table_key) address)))
+        (return (log_row_visible m (aof row) (cast (Streams *) tl_streams_held))))))
 
   (func bt_walk_values_from ((BTreeIndex * idx) (int64_t start) (void * ctx)
                              (func vcb ((void * c) (int64_t counter) (BTValue * v)) (out bool)))
@@ -4469,19 +4756,13 @@
           ;; value it was handed does not lose the rest of the chain
           (set tmp ($ v next_address))
 
-          (let ((Pointer vp . pointer))
-            (if (visible m (aof vp) (cast (Streams *) tl_streams_held))
-                (block
-                  (if (!= ($ vp address) ($ pointer address))
-                      (block
-                        (let ((binarystream * wdio2 . #'(data_in m)))
-                          (if (not ((-> wdio2 good))) ((-> wdio2 clear)))
-                          ((-> wdio2 seekg) (ptr_data (aof vp)) std::ios::beg)
-                          (($ v unpack) (cof wdio2)))))
-                  (set ($ v pointer) vp)
-                  (set counter (+ counter 1))
-                  (if (not (vcb ctx counter (aof v)))
-                      (return)))))))))
+          (if (and (visible m (aof pointer) (cast (Streams *) tl_streams_held))
+                   (or (== tl_row_judges 0) (bt_row_visible idx ($ v value))))
+              (block
+                (set ($ v pointer) pointer)
+                (set counter (+ counter 1))
+                (if (not (vcb ctx counter (aof v)))
+                    (return))))))))
 
   (func bt_walk_values ((BTreeIndex * idx) (BTKey * key) (void * ctx)
                         (func vcb ((void * c) (int64_t counter) (BTValue * v)) (out bool)))
@@ -4597,11 +4878,13 @@
                            (BTNode * node) (int64_t k) (int64_t value)
                            (BTKey * out_key)) (out void))
 
-  (struct BTUniqCtx (member int found))
+  (struct BTUniqCtx
+    (member int found)
+    (member int64_t mine))             ;; the row's own entry, passed by; -1
   (func bt_uniq_cb ((void * c) (int64_t counter) (BTValue * v)) (out bool)
     (cast void counter)
-    (cast void v)
     (let ((BTUniqCtx * uc . #'(cast (BTUniqCtx *) c)))
+      (if (== (-> v value) (-> uc mine)) (return #t))
       (set (-> uc found) 1)
       (return #f)))
 
@@ -4648,8 +4931,52 @@
     (member int64_t value)
     (member int64_t seq)
     (member int64_t query_id)
+    (member int64_t swaps)
     (member time_t at))
   (@define (code "idxpending_t std::vector<IdxPending>"))
+
+  ;; ---- an index moved to fresh pages, and who must know (1.0.5) ------
+  ;; TRUNCATE rebuilds an index beside itself and moves it over in one
+  ;; write (see "TRUNCATE BESIDE OTHER SESSIONS"). Two things a thread keeps
+  ;; for itself were made against the pages it was moved off:
+  ;;
+  ;;   AN ENTRY STILL QUEUED. Its row was in the table when the rebuild
+  ;;   walked it, whose rows the rebuild takes whoever is still writing
+  ;;   them, so the entry is in the new tree already, judged by its row.
+  ;;   Mapped at the commit as well, the row would answer twice.
+  ;;
+  ;;   WHERE AN UNMAP ENDED (tl_unmap_marks), an address in a tree nobody
+  ;;   reads any more.
+  ;;
+  ;; So the moves are counted, and each index keeps the count at its last
+  ;; one: an entry queued, or a mark made, before that is passed by.
+  ;; Written under the exclusive guard, and read under it.
+  (struct IdxSwap
+    (member const BTreeIndex * idx)
+    (member int64_t at))
+  (@define (code "idxswaps_t std::vector<IdxSwap>"))
+  (var idxswaps_t * index_swaps . nil)
+
+  ;; IDX's place in the list, made when it has none: before the first write
+  ;; of a move, so that the move itself allocates nothing
+  (func index_swap_slot ((const BTreeIndex * idx)) (out IdxSwap *)
+    (if (== index_swaps nil) (set index_swaps (new* idxswaps_t)))
+    (for ((size_t i . 0)) (< i ((-> index_swaps size))) ((++ i))
+      (if (== ($ (nth i (cof index_swaps)) idx) idx)
+          (return (aof (nth i (cof index_swaps))))))
+    (let ((IdxSwap fresh))
+      (set ($ fresh idx) idx)
+      (set ($ fresh at) 0)
+      ((-> index_swaps push_back) fresh))
+    (return (aof (nth (- ((-> index_swaps size)) 1) (cof index_swaps)))))
+
+  ;; whether IDX was moved after the count stood at SWAPS
+  (func index_swapped_since ((const BTreeIndex * idx) (int64_t swaps)) (out int)
+    (if (or (== swaps g_index_swaps) (== index_swaps nil)) (return 0))
+    (for ((size_t i . 0)) (< i ((-> index_swaps size))) ((++ i))
+      (if (== ($ (nth i (cof index_swaps)) idx) idx)
+          (return (? (> ($ (nth i (cof index_swaps)) at) swaps) 1 0))))
+    (return 0))
   (thread-local) (var idxpending_t * tl_pending . nil)
   (thread-local) (var int64_t tl_pending_seq . 0)
 
@@ -4667,6 +4994,8 @@
       (set tl_pending_seq (+ tl_pending_seq 1))
       (set ($ e seq) tl_pending_seq)
       (set ($ e query_id) (? (!= tl_txn nil) (-> tl_txn query_id) 0))
+      ;; as the count stood when the row was whole, not as it stands now
+      (set ($ e swaps) (? (< tl_row_swaps 0) g_index_swaps tl_row_swaps))
       (set ($ e at) (version_time))
       ((-> tl_pending push_back) e)))
 
@@ -4702,12 +5031,12 @@
   ;; the row is alive. The tree's values are the rows' transactional
   ;; twins and say who may see them; a log entry is written once, at the
   ;; commit or earlier, and the ROW answers the visibility question when
-  ;; a cursor reaches it (log_row_visible -- visible() itself, or at
-  ;; SNAPSHOT the version's own lifetime). That is sound because a row
+  ;; a cursor reaches it (log_row_visible). That is sound because a row
   ;; version never changes its columns (an update writes a new version at
   ;; a new address) and is never reclaimed except by TRUNCATE (rollback
-  ;; flags it dead), and TRUNCATE drops a table's log indexes before it
-  ;; frees a row (log_table_truncated) and rebuilds them after. So an
+  ;; flags it dead), and TRUNCATE frees a row only once a run that does not
+  ;; name it has replaced every run on the disk (log_replace_runs; or the
+  ;; log is dropped first, log_table_truncated). So an
   ;; entry can be early -- a row not committed yet, or rolled back -- or
   ;; late -- a row deleted or superseded -- but never wrong: a delete or
   ;; an update's old version writes nothing to the log at all.
@@ -4772,6 +5101,7 @@
     (member int64_t head)
     (member int refs)
     (member int dropped)
+    (member LogRun * next)             ;; the next released run (log_doom)
     (member logblocks_t blocks))
   (@define (code "logruns_t std::vector<LogRun *>"))
 
@@ -4780,9 +5110,16 @@
   (decl) (struct LogPend)
   (var const int64_t LOG_TIERS . 64)
 
-  ;; an index kept as a log: its runs oldest first, the records of
-  ;; released runs waiting for a sync before they may be freed, and the
-  ;; merges under way, by the tier they merge
+  ;; an index kept as a log: its runs oldest first, the released runs whose
+  ;; records wait for a sync before they may be freed, and the merges under
+  ;; way, by the tier they merge
+  ;;
+  ;; THE RELEASED RUNS ARE LINKED, not listed by their records' addresses
+  ;; (1.0.5): letting a run go asks for no memory. It is done after the head
+  ;; that replaces the run is on the disk, and by a cursor's hold on its way
+  ;; out; an address there was no room for was a run nobody freed, and once
+  ;; the run that named it replaced was replaced itself, the next open took
+  ;; it for whole and answered rows by keys they never had.
   (struct LogIndex
     (member BTreeIndex * idx)
     (member Memory * m)
@@ -4790,7 +5127,7 @@
     (member int64_t next_id)
     (member pthread_mutex_t access)
     (member logruns_t runs)
-    (member logaddrs_t doomed)
+    (member LogRun * doomed)
     (member LogPend * pending [64]))
   (@define (code "logindexes_t std::vector<LogIndex *>"))
 
@@ -5069,6 +5406,7 @@
                  (if (and (!= (-> idx is_unique) 0) (== (-> idx levels) 1))
                      (let ((BTUniqCtx uc))
                        (set ($ uc found) 0)
+                       (set ($ uc mine) -1)
                        (bt_walk_values idx (aof cur) (cast (void *) (aof uc)) bt_uniq_cb)
                        (if (== ($ uc found) 1)
                            (throw* (IndexException "unique key")))))
@@ -5113,8 +5451,79 @@
       (if (> (-> node degree) (-> idx max_degree))
           (bt_split_node idx ancestors depth node))))
 
+  ;; nonzero while a rebuild on this thread hands each row of a table to its
+  ;; own map(): the keys are the rebuild's to keep, and nothing is mapped
+  ;; (see "TRUNCATE BESIDE OTHER SESSIONS")
+  (thread-local) (var int tl_truncating . 0)
+  (decl) (func trunc_take ((BTreeIndex * idx) (const int64_t * ks)) (out void))
+
+  ;; whether a read by the transaction now running takes a lock, or waits
+  ;; for one: see visible
+  (func reads_lock () (out int)
+    (if (== tl_txn nil) (return 0))
+    (return (? (or (== (-> tl_txn isolation_level) REPEATABLE_READ)
+                   (== (-> tl_txn isolation_level) SERIALIZABLE))
+               1 0)))
+
+  ;; the entries under the whole tuple KS, one word a level: nothing where a
+  ;; level does not hold its key
+  (decl) (func bt_find_key ((BTreeIndex * idx) (int64_t node_address) (int64_t k)
+                            (BTKey * out)) (out bool))
+  (decl) (func bt_walk_tuple ((BTreeIndex * idx) (const int64_t * ks) (void * ctx)
+                              (func vcb ((void * c) (int64_t counter) (BTValue * v)) (out bool)))
+               (out void))
+  (func bt_walk_tuple ((BTreeIndex * idx) (const int64_t * ks) (void * ctx)
+                       (func vcb ((void * c) (int64_t counter) (BTValue * v)) (out bool)))
+        (out void)
+    (if (< (-> idx root_address) 0) (return))
+    (let ((BTKey keyrec))
+      (bt_key_clear (aof keyrec))
+      (if (not (bt_find_key idx (-> idx root_address) (nth 0 ks) (aof keyrec))) (return))
+      (if (== (-> idx levels) 1)
+          (bt_walk_values idx (aof keyrec) ctx vcb)
+        (if (> ($ keyrec dependents_address) -1)
+            (let ((BTreeIndex dep . #'(bt_dependent idx ($ keyrec dependents_address))))
+              (bt_walk_tuple (aof dep) (aof (nth 1 ks)) ctx vcb))))))
+
+  ;; WHETHER THE ENTRY KS -> VALUE IS IDX'S TO BE GIVEN: 0 when a rebuild
+  ;; took the row while its writer slept (RowScope). Under the exclusive
+  ;; guard, which the map after it goes on holding.
+  ;;
+  ;; A UNIQUE KEY IS WAITED FOR HERE, BEFORE ITS TREE IS DESCENDED (1.0.5).
+  ;; At REPEATABLE READ and SERIALIZABLE a read takes a lock or waits for
+  ;; one, and the look for a duplicate is a read. Through 1.0.4 it was made
+  ;; from inside the descent alone, the node and the key just read in hand,
+  ;; and it slept there with the streams given back; what it wrote after
+  ;; went into a tree others had split meanwhile. So at those levels it is
+  ;; made first, from the root, as often as it takes to make it without a
+  ;; sleep, and the descent's own, in the same hold, finds no lock but this
+  ;; transaction's.
+  (func bt_map_wanted ((BTreeIndex * idx) (const int64_t * ks) (int64_t value)) (out int)
+    (if (!= (-> idx is_dependent) 0) (return 1))
+    (if (and (!= (-> idx is_unique) 0) (== 1 (reads_lock)))
+        ;; the pages the look stands on, across a sleep
+        (letin* ((kept (WaitMark)))
+          (($ kept begin))
+          (let ((int64_t slept . -1)
+                (BTUniqCtx uc))
+            (while (!= slept tl_lock_sleeps)
+              (set slept tl_lock_sleeps)
+              (set ($ uc found) 0)
+              (set ($ uc mine) value)
+              (bt_walk_tuple idx ks (cast (void *) (aof uc)) bt_uniq_cb)
+              (if (== ($ uc found) 1)
+                  (throw* (IndexException "unique key")))))
+          (cast void 0)))
+    (if (< tl_row_swaps 0) (return 1))
+    (return (? (== 1 (index_swapped_since idx tl_row_swaps)) 0 1)))
+
   (func bt_map ((BTreeIndex * idx) (int64_t k) (int64_t value)) (out void)
     (dba_watch2 (-> idx m) "BTreeIndex map" k value)
+    (if (!= tl_truncating 0)
+        (let ((int64_t ks [1]))
+          (set (nth 0 ks) k)
+          (trunc_take idx ks)
+          (return)))
     ;; a log index queues every entry, inside an insert or not: the queue
     ;; is how its entries reach a run
     (if (== (-> idx root_address) LOG_ROOT)
@@ -5131,6 +5540,9 @@
       ;; reached from online_insert, which is already holding these; the
       ;; guard nests and does nothing. Reached bare, it locks for real.
       (letin* ((streams (Streams m)))
+        (let ((int64_t ks [1]))
+          (set (nth 0 ks) k)
+          (if (== 0 (bt_map_wanted idx ks value)) (return)))
         (if (== (-> idx root_address) -1)
             (block
               (let ((BTNode root))
@@ -5166,6 +5578,10 @@
         (block
           (bt_map idx (nth 0 ks) value)
           (return)))
+    (if (!= tl_truncating 0)
+        (block
+          (trunc_take idx ks)
+          (return)))
     ;; the whole tuple queues at the top level, never a dependent's tail
     (if (== 1 (idx_defer_here idx))
         (block
@@ -5173,6 +5589,7 @@
           (return)))
     (let ((Memory * m . #'(-> idx m)))
       (letin* ((streams (Streams m)))
+        (if (== 0 (bt_map_wanted idx ks value)) (return))
         (if (== (-> idx root_address) -1)
             (block
               (let ((BTNode root))
@@ -5268,9 +5685,15 @@
                 (block
                   (set tl_push_at (-> e at))
                   (if (!= tl_txn nil) (set (-> tl_txn query_id) (-> e query_id)))
-                  (if (> (-> (-> e idx) levels) 1)
-                      (bt_map_multi (-> e idx) (-> e ks) (-> e value))
-                    (bt_map (-> e idx) (nth 0 (-> e ks)) (-> e value)))
+                  ;; asked and mapped in one hold, the map's own nesting
+                  ;; under it: a TRUNCATE between the two would map the
+                  ;; row's entry twice (index_swapped_since)
+                  (letin* ((streams (Streams (-> (-> e idx) m))))
+                    (if (== 0 (index_swapped_since (-> e idx) (-> e swaps)))
+                        (if (> (-> (-> e idx) levels) 1)
+                            (bt_map_multi (-> e idx) (-> e ks) (-> e value))
+                          (bt_map (-> e idx) (nth 0 (-> e ks)) (-> e value))))
+                    (cast void 0))
                   (set i (+ i 1)))))))
         (cast void 0))))
 
@@ -5329,7 +5752,8 @@
     (member size_t txn)
     (member BTreeIndex * idx)
     (member int64_t key)
-    (member int64_t addr))
+    (member int64_t addr)
+    (member int64_t swaps))        ;; none moved since, or it names a tree gone
   (thread-local) (var UnmapMark tl_unmap_marks [256])
 
   (func unmap_mark_slot ((BTreeIndex * idx) (int64_t k)) (out int)
@@ -5366,6 +5790,9 @@
             ((== k ($ cur key))
              (block
                (let ((BTUnmapCtx uc)
+                     ;; as the count stands now: a move while this sleeps
+                     ;; leaves the mark it makes one from before the move
+                     (int64_t swaps . g_index_swaps)
                      (int slot . #'(unmap_mark_slot idx k))
                      (UnmapMark * mark . #'(aof (nth slot tl_unmap_marks))))
                  (set ($ uc value) value)
@@ -5373,7 +5800,8 @@
                  (set ($ uc found) -1)
                  ;; this transaction's mark on this (index, key): resume there
                  (if (!= tl_txn nil)
-                     (if (and (== (-> mark txn) (-> tl_txn id))
+                     (if (and (and (== (-> mark txn) (-> tl_txn id))
+                                   (== (-> mark swaps) g_index_swaps))
                               (and (== (-> mark idx) idx)
                                    (and (== (-> mark key) k)
                                         (> (-> mark addr) -1))))
@@ -5388,6 +5816,7 @@
                            (set (-> mark txn) (-> tl_txn id))
                            (set (-> mark idx) idx)
                            (set (-> mark key) k)
+                           (set (-> mark swaps) swaps)
                            (set (-> mark addr) ($ uc found))))))
                (set stop 1)))
             (#t
@@ -5405,7 +5834,13 @@
     (if (== (-> idx root_address) LOG_ROOT) (return))
     ;; the value to mark may still be queued
     (idx_pending_apply)
-    (letin* ((streams (Streams (-> idx m))))
+    (letin* ((streams (Streams (-> idx m)))
+             (kept (WaitMark)))
+      ;; where reads lock, the look for the entry may sleep over somebody
+      ;; else's, more than once: the pages it stands on are kept all the
+      ;; while (doomed_release). The entry it finds may then be one of a tree
+      ;; the index was moved off, and the index's own is one its row judges
+      (if (== 1 (reads_lock)) (($ kept begin)))
       (if (!= (-> idx root_address) -1)
           (let ((BTNode root_node))
             (bt_node_read idx (-> idx root_address) (aof root_node))
@@ -5414,8 +5849,6 @@
 
   ;; locate one key's record by equal-descent -- the read-only half of
   ;; the map descent, for the composite unmap
-  (decl) (func bt_find_key ((BTreeIndex * idx) (int64_t node_address) (int64_t k)
-                            (BTKey * out)) (out bool))
   (func bt_find_key ((BTreeIndex * idx) (int64_t node_address) (int64_t k)
                      (BTKey * out)) (out bool)
     (let ((BTNode node)
@@ -6547,13 +6980,16 @@
             (return #f)))
       (return (== 0 (memcmp page_key key (cast size_t HASHKEY_SIZE))))))
 
-  ;; THE RAW WALK: every allocated record of KEY that is committed in the
-  ;; offline sense, handed to CB, judged by nobody. A cursor walk would
-  ;; judge -- and at REPEATABLE READ stamp a lock on what it reads, which
-  ;; a log's own records must never carry. The hexmap reading is
-  ;; cursor_walk's own. Under the caller's exclusive guard.
-  (func key_records ((Memory * m) (const uint8_t * key) (void * ctx)
-                     (func cb ((void * c) (Pointer * p)) (out void))) (out void)
+  ;; THE RAW WALK: every allocated record of KEY, page by page in the
+  ;; file's order, handed to CB with the two control bytes it stands under
+  ;; -- each its state and its lock, a RowState and a RowLock ORed -- and
+  ;; judged by nobody. A cursor walk would judge -- and at REPEATABLE READ
+  ;; stamp a lock on what it reads, which a log's own records must never
+  ;; carry. The hexmap reading is cursor_walk's own. Under the caller's
+  ;; exclusive guard.
+  (func records_walk ((Memory * m) (const uint8_t * key) (void * ctx)
+                      (func cb ((void * c) (Pointer * p) (int online) (int offline)) (out void)))
+        (out void)
     (let ((logaddrs_t pages))
       ;; a push refused throws with the lock given back (1.0.4)
       (block
@@ -6564,6 +7000,8 @@
               (($ pages push_back) (-> e address)))
           (set e (-> e key_next))))
       (cast void 0)))
+      (if (> (($ pages size)) 1)
+          (qsort (cast (void *) (($ pages data))) (($ pages size)) (sizeof int64_t) log_addr_cmp))
       (for ((size_t pn . 0)) (< pn (($ pages size))) ((++ pn))
         (let ((int64_t page_address . #'(nth pn pages))
               (uint8_t hexbuf [4096])
@@ -6571,13 +7009,13 @@
           (cursor_page_hexmap m page_address hexbuf)
           (while (< i (-> m hbpp))
             (let ((uint8_t hb . #'(nth i hexbuf)))
-              (if (== (bitand hb 128) 0)
+              (if (!= (bitand hb RECORD_BEGINS) RECORD_BEGINS)
                   (block
                     (set i (+ i 1))
                     continue))
               (let ((int64_t start . #'(+ (addr_hexmap page_address) i))
-                    (RowState online_state . #'(cast RowState (bitand hb 12)))
-                    (RowState offline_state . #'(cast RowState (bitand (nth (+ i 1) hexbuf) 12)))
+                    (int online . #'(cast int (bitand hb 15)))
+                    (int offline . #'(cast int (bitand (nth (+ i 1) hexbuf) 15)))
                     (int64_t size . 0)
                     (bool at_end . #f)
                     (bool is_data . #f))
@@ -6593,11 +7031,36 @@
                                 (set is_data #t)
                                 (set size (+ size (size_remainder b))))))
                       (set size (+ size CHUNK_SIZE)))))
-                (if (and is_data (and (== offline_state ROW_INSERTED) (== online_state ROW_NONE)))
+                (if is_data
                     (let ((Pointer p . #'(pointer_make key (* start CHUNK_SIZE) size)))
-                      (cb ctx (aof p)))))))))))
+                      (cb ctx (aof p) online offline))))))))))
+
+  ;; the same, of the records committed in the offline sense and in
+  ;; nobody's hands
+  (struct KeyRecords
+    (member void * ctx)
+    (member func cb ((void * c) (Pointer * p)) (out void)))
+
+  (func key_records_cb ((void * c) (Pointer * p) (int online) (int offline)) (out void)
+    (let ((KeyRecords * kr . #'(cast (KeyRecords *) c)))
+      (if (and (== (bitand offline 12) (cast int ROW_INSERTED))
+               (== (bitand online 12) (cast int ROW_NONE)))
+          ((-> kr cb) (-> kr ctx) p))))
+
+  (func key_records ((Memory * m) (const uint8_t * key) (void * ctx)
+                     (func cb ((void * c) (Pointer * p)) (out void))) (out void)
+    (let ((KeyRecords kr))
+      (set ($ kr ctx) ctx)
+      (set ($ kr cb) cb)
+      (records_walk m key (cast (void *) (aof kr)) key_records_cb)))
 
   ;; ---- the directory's runs ----------------------------------------
+  ;; R's records are to be freed after a sync -- caller holds li->access,
+  ;; or the exclusive guard with nobody else on the run
+  (func log_doom ((LogIndex * li) (LogRun * r)) (out void)
+    (set (-> r next) (-> li doomed))
+    (set (-> li doomed) r))
+
   ;; R loses a hold -- caller holds li->access. The last hold gone, its
   ;; records wait for a sync (log_after_sync), unless its pages already
   ;; went back wholesale.
@@ -6605,12 +7068,8 @@
     (set (-> r refs) (- (-> r refs) 1))
     (if (> (-> r refs) 0) (return))
     (if (== (-> r dropped) 0)
-        (block
-          (for ((size_t bi . 0)) (< bi (($ (-> r blocks) size))) ((++ bi))
-            (($ (-> li doomed) push_back) ($ (nth bi (-> r blocks)) address)))
-          (if (> (-> r head) 0)
-              (($ (-> li doomed) push_back) (-> r head)))))
-    (delete* r))
+        (log_doom li r)
+      (delete* r)))
 
   ;; R out of the directory -- caller holds li->access
   (func log_unlist ((LogIndex * li) (LogRun * r)) (out void)
@@ -6638,7 +7097,10 @@
         (set (-> r dropped) 1)
         (log_unref li r)))
     (($ (-> li runs) clear))
-    (($ (-> li doomed) clear))
+    (while (!= (-> li doomed) nil)
+      (let ((LogRun * r . #'(-> li doomed)))
+        (set (-> li doomed) (-> r next))
+        (delete* r)))
     (pthread_mutex_unlock (aof (-> li access))))
 
   ;; a cursor's hold on the runs it walks: a merge finished by another
@@ -6682,6 +7144,7 @@
       (set (-> run head) -1)
       (set (-> run refs) 1)
       (set (-> run dropped) 0)
+      (set (-> run next) nil)
       (set (-> w li) li)
       (set (-> w run) run)
       (set (-> w cap) (log_block_cap (-> li m)))
@@ -6715,7 +7178,7 @@
         (log_writer_flush w)))
 
   ;; the head, naming REPLACED (nil for none), and the run joins the
-  ;; directory
+  ;; directory, out of W
   (func log_writer_end ((LogWriter * w) (logaddrs_t * replaced)) (out void)
     (log_writer_flush w)
     (let ((LogRecord rec)
@@ -6730,16 +7193,40 @@
       (if (!= replaced nil) (set ($ rec list) (cof replaced)))
       (offline_insert (-> li m) (-> li key) (cast (BaseTable *) (aof rec)))
       (set (-> run head) ($ ($ rec pointer) address))
-      ;; a push refused throws with the lock given back (1.0.4)
-      (letin* ((hold (MutexGuard (aof (-> li access)))))
-        (($ (-> li runs) push_back) run))))
+      (block
+       (letin* ((hold (MutexGuard (aof (-> li access)))))
+        (($ (-> li runs) push_back) run)
+        (cast void 0)))
+      (set (-> w run) nil)))
+
+  ;; A RUN NOT LISTED IS GIVEN UP, however its writer leaves (1.0.5): what is
+  ;; written of it goes back with the next sync's. Half written, it waited
+  ;; for the next open to be freed; whole, its head on the disk and no memory
+  ;; to list it, it was KEPT by that open, beside whatever had replaced the
+  ;; runs it named, and answered rows by keys they never had. Under the
+  ;; caller's exclusive guard.
+  (struct LogWriterHold
+    (member LogWriter * w)
+    (ctor ((LogWriter * wr))
+      (init (w wr)))
+    (dtor ()
+      (let ((LogWriter * wr . #'($ this w)))
+        (if (!= (-> wr run) nil)
+            (block
+              (pthread_mutex_lock (aof (-> (-> wr li) access)))
+              (log_doom (-> wr li) (-> wr run))
+              (pthread_mutex_unlock (aof (-> (-> wr li) access)))
+              (set (-> wr run) nil))))))
 
   (func log_write_run ((LogIndex * li) (logents_t * ents) (logaddrs_t * replaced)) (out void)
     (let ((LogWriter w))
-      (log_writer_begin li (aof w))
-      (for ((size_t i . 0)) (< i ((-> ents size))) ((++ i))
-        (log_writer_add (aof w) (aof (nth i (cof ents)))))
-      (log_writer_end (aof w) replaced)))
+      (set ($ w run) nil)
+      (letin* ((made (LogWriterHold (aof w))))
+        (log_writer_begin li (aof w))
+        (for ((size_t i . 0)) (< i ((-> ents size))) ((++ i))
+          (log_writer_add (aof w) (aof (nth i (cof ents)))))
+        (log_writer_end (aof w) replaced)
+        (cast void 0))))
 
   (func log_write_meta ((LogIndex * li)) (out void)
     (let ((LogRecord rec))
@@ -6896,21 +7383,10 @@
       (return best)))
 
   ;; ---- what a row answers ------------------------------------------
-  ;; THE ROW ANSWERS. visible() is the reader's judgment of one version,
-  ;; except at SNAPSHOT, where it walks a chain from the NEWEST version
-  ;; back -- right for a page scan, which meets the newest first, and
-  ;; wrong for a log entry naming an OLD version under its old key. There
-  ;; the version's own lifetime is the answer; the newer version has an
-  ;; entry of its own.
+  ;; THE ROW ANSWERS, with visible()'s judgment of that one version: an
+  ;; entry can name an OLD version under its old key, and the newer version
+  ;; has an entry of its own.
   (func log_row_visible ((Memory * m) (Pointer * p) (Streams * streams)) (out bool)
-    (if (and (-> m initialized)
-             (and (!= tl_txn nil) (== (-> tl_txn isolation_level) SNAPSHOT)))
-        (let ((Control c))
-          (control_clear (aof c))
-          (load_control m p (aof c))
-          (if (and (> ($ c transaction_id) 0) (== ($ c transaction_id) (-> tl_txn id)))
-              (return (== ($ c online_state) ROW_INSERTED)))
-          (return (alive_at (aof c) (-> tl_txn init_time)))))
     (return (visible m p streams)))
 
   ;; whether the row at ADDR is anything but settled dead -- what the
@@ -7044,6 +7520,8 @@
         (let ((LogRun * r . #'(nth i (cof group))))
           (($ ids push_back) (-> r id)))
         (log_iter_start li (aof (nth i its)) LOG_ALL 0))
+      (set ($ w run) nil)
+      (letin* ((made (LogWriterHold (aof w))))
       (log_writer_begin li (aof w))
       (while #t
         (let ((int64_t best . #'(log_iters_best (aof its))))
@@ -7063,6 +7541,7 @@
                 (set dropped (+ dropped 1))
               (log_writer_add (aof w) (aof ent))))))
       (log_writer_end (aof w) (aof ids))
+      (cast void 0))
       (pthread_mutex_lock (aof (-> li access)))
       (for ((size_t g . 0)) (< g ((-> group size))) ((++ g))
         (log_unlist li (nth g (cof group))))
@@ -7134,10 +7613,8 @@
       (log_unref li (nth i (-> p runs))))
     (let ((LogRun * run . #'($ (-> p w) run)))
       (if (!= run nil)
-          (block
-            (if (== doom 1)
-                (for ((size_t bi . 0)) (< bi (($ (-> run blocks) size))) ((++ bi))
-                  (($ (-> li doomed) push_back) ($ (nth bi (-> run blocks)) address))))
+          (if (== doom 1)
+              (log_doom li run)
             (delete* run))))
     (delete* p))
 
@@ -7197,7 +7674,6 @@
           (if (< best 0)
               (block
                 (log_writer_end (aof (-> p w)) (aof (-> p ids)))
-                (set ($ (-> p w) run) nil)
                 (pthread_mutex_lock (aof (-> li access)))
                 (for ((size_t i . 0)) (< i (($ (-> p runs) size))) ((++ i))
                   (let ((LogRun * r . #'(nth i (-> p runs))))
@@ -7220,6 +7696,29 @@
                   (log_writer_add (aof (-> p w)) (aof ent)))))))
       (return 0)))
 
+  ;; A MERGE REFUSED MEMORY IS GIVEN UP (1.0.5), as one a drop or an
+  ;; unmap_key interrupts is: its inputs stay listed, what it had written is
+  ;; doomed, and the tier's set is merged afresh by a later commit. Left
+  ;; under way it went on without the entry it had taken from an input and
+  ;; not yet put down -- or without the block it had filled -- and its run
+  ;; then replaced the inputs: the index was short of rows the table held.
+  (struct LogPendHold
+    (member LogIndex * li)
+    (member int64_t tier)
+    (member int armed)
+    (ctor ((LogIndex * l) (int64_t t))
+      (init (li l) (tier t) (armed 1)))
+    (dtor ()
+      (if (!= ($ this armed) 0)
+          (let ((LogIndex * l . #'($ this li)))
+            (pthread_mutex_lock (aof (-> l access)))
+            (let ((LogPend * p . #'(nth ($ this tier) (-> l pending))))
+              (if (!= p nil)
+                  (block
+                    (set (nth ($ this tier) (-> l pending)) nil)
+                    (log_pend_free l p 1))))
+            (pthread_mutex_unlock (aof (-> l access)))))))
+
   ;; a commit's share: every tier, lowest first, its set's merge begun if
   ;; one is due and carried LOG_PACE times ADDED further -- LOG_BASE at
   ;; least, so a small commit still finishes the merges of its own tier's
@@ -7229,15 +7728,18 @@
     (let ((int64_t budget . #'(* LOG_PACE added)))
       (if (< budget LOG_BASE) (set budget LOG_BASE))
       (for ((int64_t t . 0)) (< t LOG_TIERS) ((++ t))
-        (let ((LogPend * p . #'(nth t (-> li pending))))
-          (if (== p nil) (set p (log_pend_start li t)))
-          (if (!= p nil)
-              (if (== 1 (log_pend_step li p budget))
-                  (block
-                    (pthread_mutex_lock (aof (-> li access)))
-                    (set (nth t (-> li pending)) nil)
-                    (log_pend_free li p 0)
-                    (pthread_mutex_unlock (aof (-> li access))))))))))
+        (letin* ((held (LogPendHold li t)))
+          (let ((LogPend * p . #'(nth t (-> li pending))))
+            (if (== p nil) (set p (log_pend_start li t)))
+            (if (!= p nil)
+                (if (== 1 (log_pend_step li p budget))
+                    (block
+                      (pthread_mutex_lock (aof (-> li access)))
+                      (set (nth t (-> li pending)) nil)
+                      (log_pend_free li p 0)
+                      (pthread_mutex_unlock (aof (-> li access)))))))
+          (set ($ held armed) 0)
+          (cast void 0)))))
 
   ;; the lowest tier holding LOG_FANOUT runs, merged whole -- and round
   ;; again, since the merged run may complete the next tier's set: the
@@ -7346,17 +7848,48 @@
             (log_merge li (aof group) 1 k))
         (cast void 0))))
 
+  ;; ENTS, sorted, as this log's one run (1.0.5). Its head names every run
+  ;; it replaces, so the disk holds them or it; they leave the directory,
+  ;; and their records are freed once a sync has made the new one durable
+  ;; and no cursor holds them. A merge under way is given up with them.
+  ;; Under the caller's exclusive guard.
+  (func log_replace_runs ((LogIndex * li) (logents_t * ents)) (out void)
+    (let ((logruns_t group)
+          (logaddrs_t ids))
+      (block
+       (letin* ((hold (MutexGuard (aof (-> li access)))))
+        (log_pend_abandon li 1)
+        (set group (-> li runs))
+        (for ((size_t i . 0)) (< i (($ group size))) ((++ i))
+          (let ((LogRun * r . #'(nth i group)))
+            (($ ids push_back) (-> r id))))
+        (cast void 0)))
+      (log_write_run li ents (aof ids))
+      (letin* ((hold (MutexGuard (aof (-> li access)))))
+        (for ((size_t i . 0)) (< i (($ group size))) ((++ i))
+          (log_unlist li (nth i group)))
+        (cast void 0))))
+
+  (func log_free_record ((LogIndex * li) (int64_t address)) (out void)
+    (if (key_record_holds (-> li m) (-> li key) address)
+        (let ((Pointer p . #'(pointer_at (-> li m) (-> li key) address)))
+          (free_pointer (-> li m) (aof p)))))
+
   ;; the records of released runs, freed: run after a commit's first sync,
   ;; which made every run written before it durable
   (func log_free_doomed ((LogIndex * li)) (out void)
-    (let ((logaddrs_t gone))
+    (let ((LogRun * gone . nil))
       (pthread_mutex_lock (aof (-> li access)))
-      (($ gone swap) (-> li doomed))
+      (set gone (-> li doomed))
+      (set (-> li doomed) nil)
       (pthread_mutex_unlock (aof (-> li access)))
-      (for ((size_t i . 0)) (< i (($ gone size))) ((++ i))
-        (if (key_record_holds (-> li m) (-> li key) (nth i gone))
-            (let ((Pointer p . #'(pointer_at (-> li m) (-> li key) (nth i gone))))
-              (free_pointer (-> li m) (aof p)))))))
+      (while (!= gone nil)
+        (let ((LogRun * r . gone))
+          (set gone (-> r next))
+          (for ((size_t bi . 0)) (< bi (($ (-> r blocks) size))) ((++ bi))
+            (log_free_record li ($ (nth bi (-> r blocks)) address)))
+          (if (> (-> r head) 0) (log_free_record li (-> r head)))
+          (delete* r)))))
 
   ;; NOTHING THROWS FROM HERE (1.0.4): a commit calls it with its
   ;; intention already on disk, where a throw is a commit neither made nor
@@ -7422,6 +7955,7 @@
           (block
             (set li (new* LogIndex))
             (pthread_mutex_init (aof (-> li access)) nil)
+            (set (-> li doomed) nil)
             (for ((int64_t t . 0)) (< t LOG_TIERS) ((++ t))
               (set (nth t (-> li pending)) nil))
             ((-> log_registry push_back) li)))
@@ -7595,6 +8129,7 @@
               (set (-> run head) (-> hd address))
               (set (-> run refs) 1)
               (set (-> run dropped) 0)
+              (set (-> run next) nil)
               (for ((size_t b . 0)) (< b (($ ($ ld blocks) size))) ((++ b))
                 (let ((LogBlockInfo * bi . #'(aof (nth b ($ ld blocks)))))
                   (if (== (-> bi run) (-> hd id))
@@ -7775,6 +8310,671 @@
               (letin* ((streams (Streams (-> idx m))))
                 (log_to_tree idx key)
                 (cast void 0)))))))
+
+  ;; ==================================================================
+  ;; TRUNCATE BESIDE OTHER SESSIONS (1.0.5)
+  ;;
+  ;; A TRUNCATE frees a table's dead rows, and rebuilds the table's indexes
+  ;; because the table is then at its smallest (see drop_key_pages).
+  ;; Through 1.0.4 it did so in steps, the streams guard given back between
+  ;; them, and the rebuilt entries were the truncating transaction's own
+  ;; writes. Beside any other session that was wrong six ways, each one a
+  ;; section of vacuum-check.cpp:
+  ;;
+  ;;   1. nobody else saw an entry before the truncate's commit, so every
+  ;;      read through an index found nothing until then;
+  ;;   2. rolled back, or its client gone before the commit, it left every
+  ;;      index of the table empty, for good;
+  ;;   3. a row another transaction had inserted and not committed was no
+  ;;      row the rebuild could see, and the entry staged for it stood in
+  ;;      the tree that was dropped: committed, the row was in no index;
+  ;;   4. a row whose delete another transaction had not committed was
+  ;;      mapped as alive, and nothing told the new entry when the delete
+  ;;      was: the index went on answering a row that was gone;
+  ;;   5. a cursor part way through an index, in its callback's window,
+  ;;      went on into pages that were something else by then: it threw, or
+  ;;      it ended early and said nothing;
+  ;;   6. a row that had died since another session's statement or snapshot
+  ;;      began was taken from under it.
+  ;;
+  ;; WHAT IT DOES NOW, in one hold of the exclusive guard, so that another
+  ;; session meets the table as it was or as it is, and waits in between:
+  ;;
+  ;;   THE ROWS ARE READ BY THEIR RECORDS, not by what this transaction may
+  ;;   see. A settled row's entry is settled, born when its row was. A dead
+  ;;   row that an open statement or snapshot may still read
+  ;;   (reclaim_horizon) stays, and its entry dies when it did. A row in a
+  ;;   transaction's hands -- inserted, updated or deleted and not settled
+  ;;   -- has an entry THE ROW JUDGES (tl_row_judges), right whichever way
+  ;;   that transaction ends.
+  ;;
+  ;;   EACH INDEX IS BUILT BESIDE ITSELF, on pages of its own, whole, from
+  ;;   its sorted keys, while the one it replaces is not touched. Then one
+  ;;   write moves it: the root in its catalogue record -- or, for a log
+  ;;   index, the head of a run that names the runs it replaces. Killed
+  ;;   anywhere, the store holds the old index or the new one.
+  ;;
+  ;;   THE OLD PAGES WAIT FOR THE LAST CURSOR ON THEM. A cursor that began
+  ;;   before the move goes on through the tree it began in, which holds
+  ;;   every row its statement may see, and the pages go back to the
+  ;;   allocator once no statement that old is open (doomed_release). A log
+  ;;   index's runs already did.
+  ;;
+  ;;   AND THE DEAD ROWS ARE FREED LAST, when no index on the disk names
+  ;;   one any more.
+  ;;
+  ;; NOTHING OF IT IS STAGED. What a truncate has done stands when it
+  ;; returns, whatever becomes of the transaction it ran in -- as the rows
+  ;; it freed always did.
+  ;;
+  ;; WHY IT BUILDS IN BULK. Everybody waits for the hold, so it is as short
+  ;; as the work allows: a tree is written bottom up from its sorted keys,
+  ;; every record once with its neighbours known, where mapping a row at a
+  ;; time descended the tree for each and wrote five records again for
+  ;; every one it added.
+  ;; ==================================================================
+
+  ;; one row of the table, as its record says
+  (struct TruncRow
+    (member int64_t address)
+    (member int64_t born)
+    (member int64_t died)              ;; dead, and somebody may still read it
+    (member int flying))               ;; in an open transaction's hands
+  (@define (code "truncrows_t std::vector<TruncRow>"))
+
+  (struct TruncKey
+    (member int64_t key)
+    (member int64_t entry))
+  (@define (code "trunckeys_t std::vector<TruncKey>"))
+  (@define (code "pointers_t std::vector<Pointer>"))
+
+  ;; one of the table's indexes: its entries' keys, LEVELS words an entry,
+  ;; and the row each entry names; for a tree the pages it stands on, their
+  ;; free spans, and the root of the one built beside it
+  (struct TruncIndex
+    (member BTreeIndex * idx)
+    (member logaddrs_t keys)
+    (member logaddrs_t rows)
+    (member logaddrs_t old)
+    (member FreeEntry * spans)
+    (member int64_t root)
+    (member int building))
+  (@define (code "truncindexes_t std::vector<TruncIndex *>"))
+
+  (struct Truncation
+    (member Memory * m)
+    (member const uint8_t * key)
+    (member func remap ((void * c) (Pointer * p)) (out void))
+    (member int reclaim)
+    (member int64_t horizon)
+    (member int64_t twice)             ;; live rows a UNIQUE key is shared by
+    (member truncrows_t rows)
+    (member pointers_t dead)
+    (member truncindexes_t idxs))
+  ;; the one this thread is making: where trunc_index and trunc_take file
+  (thread-local) (var Truncation * tl_truncation . nil)
+
+  ;; the rebuild's hold on the thread, given back however it leaves
+  (struct TruncScope
+    (member Truncation * t)
+    (member Truncation * outer_)
+    (ctor ((Truncation * tr))
+      (init (t tr) (outer_ nil))
+      (set ($ this outer_) tl_truncation)
+      (set tl_truncation tr))
+    (dtor ()
+      (set tl_truncating 0)
+      (set tl_truncation ($ this outer_))
+      (let ((Truncation * tr . #'($ this t)))
+        (for ((size_t i . 0)) (< i (($ (-> tr idxs) size))) ((++ i))
+          (let ((TruncIndex * x . #'(nth i (-> tr idxs))))
+            (while (!= (-> x spans) nil)
+              (let ((FreeEntry * e . #'(-> x spans)))
+                (set (-> x spans) (-> e next))
+                (delete* e)))
+            (delete* x)))
+        (($ (-> tr idxs) clear)))))
+
+  ;; IDX is one of the table's: what a table's own TRUNCATE hook says of
+  ;; each index it has
+  (func trunc_index ((BTreeIndex * idx)) (out void)
+    (if (== tl_truncation nil)
+        (throw* (MemoryException "an index named to no truncate")))
+    (let ((TruncIndex * x . #'(new* TruncIndex)))
+      (set (-> x idx) idx)
+      (set (-> x spans) nil)
+      (set (-> x root) -1)
+      (set (-> x building) 0)
+      (($ (-> tl_truncation idxs) push_back) x)))
+
+  ;; the row just read has the entry KS in IDX (bt_map, bt_map_multi)
+  (func trunc_take ((BTreeIndex * idx) (const int64_t * ks)) (out void)
+    (let ((Truncation * t . tl_truncation))
+      (for ((size_t i . 0)) (< i (($ (-> t idxs) size))) ((++ i))
+        (let ((TruncIndex * x . #'(nth i (-> t idxs))))
+          (if (== (-> x idx) idx)
+              (block
+                (for ((int64_t l . 0)) (< l (-> idx levels)) ((++ l))
+                  (($ (-> x keys) push_back) (nth l ks)))
+                (($ (-> x rows) push_back) (- (cast int64_t (($ (-> t rows) size))) 1))
+                (return)))))))
+
+  ;; one record of the table: dead and taken, or a row its indexes name
+  (func trunc_record ((void * c) (Pointer * p) (int online) (int offline)) (out void)
+    (cast void online)
+    (cast void offline)
+    (let ((Truncation * t . #'(cast (Truncation *) c))
+          (Control ctl)
+          (TruncRow r))
+      (control_clear (aof ctl))
+      (load_control (-> t m) p (aof ctl))
+      (set ($ r address) (-> p address))
+      (set ($ r born) (cast int64_t ($ ctl create_time)))
+      (set ($ r died) 0)
+      (set ($ r flying) (? (!= ($ ctl online_state) ROW_NONE) 1 0))
+      (if (== ($ r flying) 0)
+          (block
+            ;; a record that holds nothing anybody may see
+            (if (== ($ ctl offline_state) ROW_NONE) (return))
+            (if (!= ($ ctl offline_state) ROW_INSERTED)
+                (block
+                  (set ($ r died) (cast int64_t ($ ctl modify_time)))
+                  (if (and (== ($ ctl online_lock) LOCK_NONE)
+                           (<= ($ r died) (-> t horizon)))
+                      (block
+                        (if (== (-> t reclaim) 1) (($ (-> t dead) push_back) (cof p)))
+                        (return)))
+                  (if (<= ($ r died) 0) (set ($ r died) 1))))))
+      (if (== (($ (-> t idxs) size)) 0) (return))
+      (($ (-> t rows) push_back) r)
+      ((-> t remap) (cast (void *) (-> t m)) p)))
+
+  ;; ---- the pages an index stands on, and the ones it is built on -----
+  (func key_pages_list ((Memory * m) (const uint8_t * key) (logaddrs_t * out)) (out void)
+    (letin* ((plh (MutexGuard (aof (-> m page_list_access)))))
+      (let ((PageEntry * e . #'(page_chain m key)))
+        (while (!= e nil)
+          (if (== 0 (memcmp (-> e key) key (cast size_t HASHKEY_SIZE)))
+              ((-> out push_back) (-> e address)))
+          (set e (-> e key_next))))
+      (cast void 0)))
+
+  ;; KEY's free spans off the allocator's list and onto CHAIN: what KEY is
+  ;; given next lands on other pages
+  (func key_spans_take ((Memory * m) (const uint8_t * key) (FreeEntry ** chain)) (out void)
+    (letin* ((flh (MutexGuard (aof (-> m free_list_access)))))
+      (let ((int64_t base . #'(* (key_bucket key) FREE_CLASSES)))
+        (for ((int64_t c . 0)) (< c FREE_CLASSES) ((++ c))
+          (let ((FreeEntry * prev . nil)
+                (FreeEntry * e . #'(nth (+ base c) (-> m free_heads))))
+            (while (!= e nil)
+              (let ((FreeEntry * here . e))
+                (set e (-> e next))
+                (if (== 0 (memcmp (-> here key) key (cast size_t HASHKEY_SIZE)))
+                    (block
+                      (if (== prev nil)
+                          (set (nth (+ base c) (-> m free_heads)) e)
+                        (set (-> prev next) e))
+                      (set (-> here next) (cof chain))
+                      (set (cof chain) here))
+                  (set prev here)))))))
+      (cast void 0)))
+
+  (func key_spans_back ((Memory * m) (FreeEntry ** chain)) (out void)
+    (letin* ((flh (MutexGuard (aof (-> m free_list_access)))))
+      (while (!= (cof chain) nil)
+        (let ((FreeEntry * e . #'(cof chain))
+              (int64_t slot . #'(free_slot (-> e key) (-> e size))))
+          (set (cof chain) (-> e next))
+          (set (-> e next) (nth slot (-> m free_heads)))
+          (set (nth slot (-> m free_heads)) e)))
+      (cast void 0)))
+
+  (func addr_among ((const logaddrs_t * sorted) (int64_t address)) (out int)
+    (let ((size_t lo . 0)
+          (size_t hi . #'((-> sorted size))))
+      (while (< lo hi)
+        (let ((size_t mid . #'(/ (+ lo hi) 2)))
+          (if (< (nth mid (cof sorted)) address)
+              (set lo (+ mid 1))
+            (set hi mid))))
+      (return (? (and (< lo ((-> sorted size))) (== (nth lo (cof sorted)) address)) 1 0))))
+
+  ;; KEY's pages that are among OLD (WHICH 1), or are not (0), to another
+  ;; key: to FREE_HASHKEY on the disk too, wiped for whoever is given them
+  ;; next, to DOOMED_HASHKEY in memory alone, as they stand
+  (func key_pages_move ((Memory * m) (const uint8_t * key) (const logaddrs_t * old)
+                        (int which) (const uint8_t * to)) (out void)
+    (letin* ((plh (MutexGuard (aof (-> m page_list_access)))))
+      (let ((PageEntry * e . #'(page_chain m key))
+            (PageEntry * nxt . nil))
+        (while (!= e nil)
+          ;; taken before the rekey moves this entry out of the chain
+          (set nxt (-> e key_next))
+          (if (and (== 0 (memcmp (-> e key) key (cast size_t HASHKEY_SIZE)))
+                   (== (addr_among old (-> e address)) which))
+              (block
+                (if (== 0 (memcmp to FREE_HASHKEY (cast size_t HASHKEY_SIZE)))
+                    (allocate_page m FREE_HASHKEY (-> e address)))
+                (page_rekey m e to)))
+          (set e nxt)))
+      (cast void 0)))
+
+  ;; the pages indexes were moved off, back to the allocator, once no
+  ;; cursor that may stand on one is open. Under the exclusive guard; it
+  ;; allocates nothing and throws nothing, as a commit asks of it.
+  (func doomed_release ((Memory * m)) (out void)
+    (if (== (-> m doomed_at) 0) (return))
+    (if (< (statements_since) (-> m doomed_at)) (return))
+    ;; the cache may go on holding records of theirs: nobody asks for one
+    ;; again, and a record written where one was forgets it (record_put,
+    ;; offline_insert)
+    (letin* ((plh (MutexGuard (aof (-> m page_list_access)))))
+      (let ((PageEntry * e . #'(page_chain m DOOMED_HASHKEY))
+            (PageEntry * nxt . nil))
+        (while (!= e nil)
+          (set nxt (-> e key_next))
+          (if (== 0 (memcmp (-> e key) DOOMED_HASHKEY (cast size_t HASHKEY_SIZE)))
+              (block
+                (allocate_page m FREE_HASHKEY (-> e address))
+                (page_rekey m e FREE_HASHKEY)))
+          (set e nxt)))
+      (cast void 0))
+    (set (-> m doomed_at) 0))
+
+  ;; a build given up -- a refusal thrown out of it: what it had written
+  ;; goes back to the allocator and the tree it was to replace is as it was
+  (func trunc_build_undo ((Memory * m) (TruncIndex * x)) (out void)
+    (let ((BTreeIndex * idx . #'(-> x idx))
+          (FreeEntry * tails . nil))
+      (key_spans_take m (-> idx hash_key) (aof tails))
+      (key_pages_move m (-> idx hash_key) (aof (-> x old)) 0 FREE_HASHKEY)
+      (if (> (-> idx levels) 1)
+          (block
+            (key_spans_take m (-> idx dep_hash_key) (aof tails))
+            (key_pages_move m (-> idx dep_hash_key) (aof (-> x old)) 0 FREE_HASHKEY)))
+      ;; the spans of the pages that went back whole
+      (while (!= tails nil)
+        (let ((FreeEntry * e . tails))
+          (set tails (-> e next))
+          (delete* e)))
+      (key_spans_back m (aof (-> x spans)))
+      (set (-> x building) 0)))
+
+  (struct TruncUndo
+    (member Truncation * t)
+    (member int armed)
+    (ctor ((Truncation * tr))
+      (init (t tr) (armed 1)))
+    (dtor ()
+      (if (!= ($ this armed) 0)
+          (let ((Truncation * tr . #'($ this t)))
+            (for ((size_t i . 0)) (< i (($ (-> tr idxs) size))) ((++ i))
+              (let ((TruncIndex * x . #'(nth i (-> tr idxs))))
+                (if (== (-> x building) 1)
+                    (trunc_build_undo (-> tr m) x))))))))
+
+  ;; ---- a tree, bottom up ---------------------------------------------
+  (struct BulkBuild
+    (member Memory * m)
+    (member const TruncRow * rows)
+    (member const int64_t * keys)      ;; LEVELS words an entry
+    (member const int64_t * names)     ;; the row an entry names
+    (member int64_t * order)           ;; the entries, sorted level by level
+    (member int64_t levels)
+    (member int64_t least)             ;; min_degree + 1 and max_degree + 1:
+    (member int64_t most)              ;;   a node's children, at both ends
+    (member int64_t unique)
+    (member int64_t twice)
+    (member const uint8_t * top_key)
+    (member const uint8_t * dep_key))
+
+  ;; OBJ written once at its pointer, its control as C says
+  (func record_put ((Memory * m) (BaseTable * obj) (const Control * c)) (out void)
+    (bt_cache_forget m ($ (-> obj pointer) address))
+    (if (not ((-> (-> m data_io) good)))
+        ((-> (-> m data_io) clear)))
+    ((-> (-> m data_io) seekp) (ptr_data (aof (-> obj pointer))) std::ios::beg)
+    ((-> obj pack) (cof (-> m data_io)))
+    (dump_control m (aof (-> obj pointer)) c)
+    (full_hexmap m (aof (-> obj pointer))))
+
+  ;; the entry of row R, as its row stands
+  (func trunc_control ((const TruncRow * r) (Control * c)) (out void)
+    (control_clear c)
+    (set (-> c offline_state) ROW_INSERTED)
+    (if (!= (-> r flying) 0)
+        ;; the row judges it: see tl_row_judges
+        (block
+          (set (-> c offline_lock) LOCK_SHARED)
+          (return)))
+    (set (-> c create_time) (cast time_t (-> r born)))
+    (if (!= (-> r died) 0)
+        (block
+          (set (-> c offline_state) ROW_DELETED)
+          (set (-> c modify_time) (cast time_t (-> r died))))))
+
+  ;; the entries FROM..TO of one key as its value chain: answers its head
+  (func bulk_chain ((BulkBuild * b) (int64_t from) (int64_t to) (const uint8_t * key)) (out int64_t)
+    (let ((int64_t head . -1)
+          (int64_t live . 0))
+      (for ((int64_t i . from)) (< i to) ((++ i))
+        (let ((const TruncRow * r . #'(aof (nth (nth (nth i (-> b order)) (-> b names)) (-> b rows))))
+              (BTValue v)
+              (Control c))
+          (set ($ v value) (-> r address))
+          (set ($ v next_address) head)
+          (set ($ v pointer) (allocate (-> b m) key 16))
+          (trunc_control r (aof c))
+          (record_put (-> b m) (cast (BaseTable *) (aof v)) (aof c))
+          (set head ($ ($ v pointer) address))
+          (if (and (== (-> r flying) 0) (== (-> r died) 0))
+              (set live (+ live 1)))))
+      (if (and (!= (-> b unique) 0) (> live 1))
+          (set (-> b twice) (+ (-> b twice) (- live 1))))
+      (return head)))
+
+  (func int_power ((int64_t base) (int64_t n)) (out int64_t)
+    (let ((int64_t p . 1))
+      (for ((int64_t i . 0)) (< i n) ((++ i))
+        (set p (* p base)))
+      (return p)))
+
+  ;; A TREE OF N KEYS HAS N + 1 GAPS, and a node's gaps are its children's
+  ;; gaps together: a leaf of D keys has D + 1, a node of C children the sum
+  ;; of theirs, its C - 1 keys standing between them. So a subtree HEIGHT
+  ;; high holds between LEAST^HEIGHT and MOST^HEIGHT gaps, and one is made
+  ;; by sharing its gaps out evenly among as many children as keep each of
+  ;; them between the two for the height below. FILL is the children a node
+  ;; would have were every node the same.
+  (func bulk_children ((BulkBuild * b) (int64_t gaps) (int64_t height) (int64_t fill) (int root))
+        (out int64_t)
+    (let ((int64_t small . #'(int_power (-> b least) (- height 1)))
+          (int64_t big . #'(int_power (-> b most) (- height 1)))
+          (int64_t want . #'(int_power fill (- height 1)))
+          (int64_t lo . 0)
+          (int64_t hi . 0)
+          (int64_t n . 0))
+      (set lo (/ (+ gaps (- big 1)) big))
+      (set hi (/ gaps small))
+      (set n (/ (+ gaps (/ want 2)) want))
+      (if (== root 1)
+          (if (< lo 2) (set lo 2))
+        (if (< lo (-> b least)) (set lo (-> b least))))
+      (if (> hi (-> b most)) (set hi (-> b most)))
+      (if (< n lo) (set n lo))
+      (if (> n hi) (set n hi))
+      (return n)))
+
+  (decl) (func bulk_level ((BulkBuild * b) (int64_t level) (int64_t from) (int64_t to)) (out int64_t))
+  (decl) (func bulk_node ((BulkBuild * b) (int64_t level) (const int64_t * starts) (int64_t group)
+                          (int64_t gaps) (int64_t height) (int64_t fill) (int root)) (out int64_t))
+
+  ;; the node over the keys GROUP .. GROUP + GAPS - 2 of this level, each
+  ;; the entries STARTS says: answers its address
+  (func bulk_node ((BulkBuild * b) (int64_t level) (const int64_t * starts) (int64_t group)
+                   (int64_t gaps) (int64_t height) (int64_t fill) (int root)) (out int64_t)
+    (let ((Memory * m . #'(-> b m))
+          (const uint8_t * key . #'(? (== level 0) (-> b top_key) (-> b dep_key)))
+          (int64_t degree . #'(- gaps 1))
+          (logaddrs_t subs)            ;; the children's addresses
+          (logaddrs_t mine)            ;; the keys that stand in this node
+          (pointers_t places)          ;; and where each is written
+          (Control c))
+      (if (> height 1)
+          (let ((int64_t children . #'(bulk_children b gaps height fill root))
+                (int64_t share . #'(/ gaps children))
+                (int64_t over . #'(% gaps children))
+                (int64_t g . group))
+            (set degree (- children 1))
+            (for ((int64_t i . 0)) (< i children) ((++ i))
+              (let ((int64_t part . #'(+ share (? (< i over) 1 0))))
+                (($ subs push_back) (bulk_node b level starts g part (- height 1) fill 0))
+                (set g (+ g part))
+                ;; the key between this child and the next
+                (if (< i (- children 1)) (($ mine push_back) (- g 1))))))
+        (for ((int64_t i . 0)) (< i degree) ((++ i))
+          (($ mine push_back) (+ group i))))
+
+      ;; the keys' places first, so that each is written once, knowing its
+      ;; neighbours
+      (for ((int64_t i . 0)) (< i degree) ((++ i))
+        (($ places push_back) (allocate m key 56)))
+      (control_clear (aof c))
+      (set ($ c offline_state) ROW_INSERTED)
+      (set ($ c create_time) (version_time))
+      (for ((int64_t i . 0)) (< i degree) ((++ i))
+        (let ((BTKey k)
+              (int64_t from . #'(nth (nth i mine) starts))
+              (int64_t to . #'(nth (+ (nth i mine) 1) starts)))
+          (bt_key_clear (aof k))
+          (set ($ k key) (nth (+ (* (nth from (-> b order)) (-> b levels)) level) (-> b keys)))
+          (if (== level (- (-> b levels) 1))
+              (set ($ k values_address) (bulk_chain b from to key))
+            (set ($ k dependents_address) (bulk_level b (+ level 1) from to)))
+          (if (> i 0) (set ($ k left_address) ($ (nth (- i 1) places) address)))
+          (if (< i (- degree 1)) (set ($ k right_address) ($ (nth (+ i 1) places) address)))
+          (if (> height 1)
+              (block
+                (set ($ k left_node_address) (nth i subs))
+                (set ($ k right_node_address) (nth (+ i 1) subs))))
+          (set ($ k pointer) (nth i places))
+          (record_put m (cast (BaseTable *) (aof k)) (aof c))))
+      (let ((BTNode node))
+        (bt_node_clear (aof node))
+        (set ($ node degree) degree)
+        (set ($ node is_internal) (? (> height 1) 1 0))
+        (set ($ node keys_address) ($ (nth 0 places) address))
+        (set ($ node pointer) (allocate m key 24))
+        (record_put m (cast (BaseTable *) (aof node)) (aof c))
+        (return ($ ($ node pointer) address)))))
+
+  (func trunc_key_cmp ((const void * a) (const void * b)) (out int)
+    (let ((const TruncKey * x . #'(cast (const TruncKey *) a))
+          (const TruncKey * y . #'(cast (const TruncKey *) b)))
+      (if (< (-> x key) (-> y key)) (return -1))
+      (if (> (-> x key) (-> y key)) (return 1))
+      ;; the rows' own order, the same in every index of the table: a mass
+      ;; delete that walks one chain finds its rows in that order in all of
+      ;; them (tl_unmap_marks)
+      (if (< (-> x entry) (-> y entry)) (return -1))
+      (if (> (-> x entry) (-> y entry)) (return 1))
+      (return 0)))
+
+  ;; the tree of the entries FROM..TO by their LEVELth key: answers its
+  ;; root, -1 for none
+  (func bulk_level ((BulkBuild * b) (int64_t level) (int64_t from) (int64_t to)) (out int64_t)
+    (if (>= from to) (return -1))
+    (let ((logaddrs_t starts)
+          (int64_t gaps . 0)
+          (int64_t height . 1)
+          (int64_t holds . #'(-> b most))
+          (int64_t fill . #'(-> b least)))
+      (block
+        (let ((trunckeys_t ks)
+              (int64_t n . #'(- to from)))
+          (($ ks resize) (cast size_t n))
+          (for ((int64_t i . 0)) (< i n) ((++ i))
+            (let ((int64_t e . #'(nth (+ from i) (-> b order))))
+              (set ($ (nth i ks) entry) e)
+              (set ($ (nth i ks) key) (nth (+ (* e (-> b levels)) level) (-> b keys)))))
+          (if (> n 1)
+              (qsort (cast (void *) (($ ks data))) (cast size_t n) (sizeof TruncKey) trunc_key_cmp))
+          (for ((int64_t i . 0)) (< i n) ((++ i))
+            (set (nth (+ from i) (-> b order)) ($ (nth i ks) entry))
+            (if (or (== i 0) (!= ($ (nth i ks) key) ($ (nth (- i 1) ks) key)))
+                (($ starts push_back) (+ from i))))))
+      (set gaps (+ (cast int64_t (($ starts size))) 1))
+      (($ starts push_back) to)
+      ;; as low as the keys allow, and as evenly filled
+      (while (< holds gaps)
+        (set holds (* holds (-> b most)))
+        (set height (+ height 1)))
+      (while (< (int_power fill height) gaps)
+        (set fill (+ fill 1)))
+      (return (bulk_node b level (($ starts data)) 0 gaps height fill 1))))
+
+  ;; the index of X built beside itself: a tree's root in X, or a log's
+  ;; one run, which is the move itself
+  (func trunc_build ((Truncation * t) (TruncIndex * x)) (out void)
+    (let ((Memory * m . #'(-> t m))
+          (BTreeIndex * idx . #'(-> x idx))
+          (int64_t n . #'(cast int64_t (($ (-> x rows) size)))))
+      (if (== (-> idx root_address) LOG_ROOT)
+          (let ((logents_t ents))
+            (($ ents resize) (cast size_t n))
+            (for ((int64_t i . 0)) (< i n) ((++ i))
+              (set ($ (nth i ents) key) (nth i (-> x keys)))
+              (set ($ (nth i ents) value) ($ (nth (nth i (-> x rows)) (-> t rows)) address)))
+            (if (> n 1)
+                (qsort (cast (void *) (($ ents data))) (cast size_t n) (sizeof LogEnt) log_ent_cmp))
+            (log_replace_runs (log_of idx) (aof ents))
+            (return)))
+      (let ((BulkBuild b)
+            (logaddrs_t order))
+        (($ order resize) (cast size_t n))
+        (for ((int64_t i . 0)) (< i n) ((++ i))
+          (set (nth i order) i))
+        (set ($ b m) m)
+        (set ($ b rows) (($ (-> t rows) data)))
+        (set ($ b keys) (($ (-> x keys) data)))
+        (set ($ b names) (($ (-> x rows) data)))
+        (set ($ b order) (($ order data)))
+        (set ($ b levels) (-> idx levels))
+        (set ($ b least) (+ (-> idx min_degree) 1))
+        (set ($ b most) (+ (-> idx max_degree) 1))
+        (set ($ b unique) (-> idx is_unique))
+        (set ($ b twice) 0)
+        (set ($ b top_key) (-> idx hash_key))
+        (set ($ b dep_key) (-> idx dep_hash_key))
+        ;; THE PAGES IT STANDS ON ARE LISTED BEFORE A REFUSAL MEANS TO UNDO
+        ;; BY THE LIST: with a list cut short by the refusal, what the undo
+        ;; gives back would be the live tree
+        (key_pages_list m (-> idx hash_key) (aof (-> x old)))
+        (if (> (-> idx levels) 1)
+            (key_pages_list m (-> idx dep_hash_key) (aof (-> x old))))
+        (if (> (($ (-> x old) size)) 1)
+            (qsort (cast (void *) (($ (-> x old) data))) (($ (-> x old) size))
+                   (sizeof int64_t) log_addr_cmp))
+        (set (-> x building) 1)
+        (key_spans_take m (-> idx hash_key) (aof (-> x spans)))
+        (if (> (-> idx levels) 1)
+            (key_spans_take m (-> idx dep_hash_key) (aof (-> x spans))))
+        (set (-> x root) (bulk_level (aof b) 0 0 n))
+        (set (-> t twice) (+ (-> t twice) ($ b twice)))
+        ;; its place in the moves' list, so that the move allocates nothing
+        (index_swap_slot idx))))
+
+  ;; the whole of it, for a TRUNCATE and for an index met for the first time
+  (func trunc_run ((Truncation * t) (func indexes ((void * mm)) (out void))) (out void)
+    (let ((Memory * m . #'(-> t m)))
+      (letin* ((scope (TruncScope t)))
+        ;; the table's indexes name themselves BEFORE the guard is taken: a
+        ;; compiled object attaches them at the first asking, under a lock of
+        ;; its own that another session may hold while it waits for the guard
+        (if (!= indexes nil) (indexes (cast (void *) m)))
+        (set tl_want_shared 0)
+        (letin* ((streams (Streams m))
+                 (undo (TruncUndo t)))
+          (doomed_release m)
+          (set (-> t horizon) (reclaim_horizon))
+          (set tl_truncating 1)
+          (records_walk m (-> t key) (cast (void *) t) trunc_record)
+          (set tl_truncating 0)
+          (let ((size_t n . #'(($ (-> t idxs) size)))
+                (int trees . 0))
+            (for ((size_t i . 0)) (< i n) ((++ i))
+              (let ((TruncIndex * x . #'(nth i (-> t idxs))))
+                (trunc_build t x)
+                (if (== (-> x building) 1) (set trees 1))))
+            ;; what was built is on the disk before a root names it
+            (if (> n 0) (sync_disk m))
+            ;; NOTHING BELOW ALLOCATES OR THROWS: each index is the old one
+            ;; or the new one, and the rows are all there until every one is
+            ;; the new
+            (set ($ undo armed) 0)
+            (if (== trees 1)
+                (block
+                  (set g_index_swaps (+ g_index_swaps 1))
+                  (for ((size_t i . 0)) (< i n) ((++ i))
+                    (let ((TruncIndex * x . #'(nth i (-> t idxs)))
+                          (BTreeIndex * idx . #'(-> x idx)))
+                      (if (== (-> x building) 1)
+                          (block
+                            (set (-> idx root_address) (-> x root))
+                            (if (!= ($ (-> idx record_pointer) hash_key) nil)
+                                (bt_update_record idx))
+                            ;; (the tail's hint names the old root, and
+                            ;; is passed by for it: bt_tail_append)
+                            (set (-> (index_swap_slot idx) at) g_index_swaps)))))
+                  (sync_disk m)
+                  (for ((size_t i . 0)) (< i n) ((++ i))
+                    (let ((TruncIndex * x . #'(nth i (-> t idxs)))
+                          (BTreeIndex * idx . #'(-> x idx)))
+                      (if (== (-> x building) 1)
+                          (block
+                            (key_pages_move m (-> idx hash_key) (aof (-> x old)) 1 DOOMED_HASHKEY)
+                            (if (> (-> idx levels) 1)
+                                (key_pages_move m (-> idx dep_hash_key) (aof (-> x old)) 1 DOOMED_HASHKEY))))))
+                  (set (-> m doomed_at) (cast int64_t (version_time)))))
+            ;; the runs a log's new one replaced, as after a commit's sync
+            (if (> n 0) (log_after_sync m)))
+          ;; NEIGHBOURS GO BACK AS ONE SPAN. Freed a row at a time, each
+          ;; one is written into the free run beside it, which free_pointer
+          ;; walks a chunk at a time to find: a page of dead rows cost the
+          ;; square of its rows, 5 s for 40 000 of them, with everybody
+          ;; waiting for it
+          (let ((size_t i . 0)
+                (size_t dn . #'(($ (-> t dead) size))))
+            (while (< i dn)
+              (let ((Pointer span . #'(nth i (-> t dead)))
+                    (int64_t end . 0))
+                (set end (+ ($ span address) (ptr_actual_size (aof span))))
+                (set i (+ i 1))
+                (while (and (< i dn) (== ($ (nth i (-> t dead)) address) end))
+                  (set end (+ end (ptr_actual_size (aof (nth i (-> t dead))))))
+                  (set i (+ i 1)))
+                (set ($ span size) (- (- end ($ span address)) CONTROL_SIZE))
+                (free_pointer m (aof span)))))
+          (doomed_release m)
+          ((-> (-> m hexmap_io) flush))
+          ((-> (-> m data_io) flush))
+          (cast void 0))
+        (cast void 0))))
+
+  ;; TRUNCATE: the table under KEY rid of its settled dead rows, its
+  ;; indexes -- what INDEXES names, each through trunc_index -- rebuilt over
+  ;; the rest. REMAP reads the row at P and calls its map(): the first
+  ;; argument is M. Answers how many rows were freed.
+  (func truncate_table ((Memory * m) (const uint8_t * key)
+                        (func indexes ((void * mm)) (out void))
+                        (func remap ((void * c) (Pointer * p)) (out void))) (out size_t)
+    (dba_watch0 m "Truncate")
+    (let ((Truncation t))
+      (set ($ t m) m)
+      (set ($ t key) key)
+      (set ($ t remap) remap)
+      (set ($ t reclaim) 1)
+      (set ($ t twice) 0)
+      (trunc_run (aof t) indexes)
+      (return (($ ($ t dead) size)))))
+
+  ;; the same for an index a store meets for the first time, over the rows
+  ;; the table already holds: no row is freed. Answers how many live rows
+  ;; share a UNIQUE key with another -- 0 is an index as it should be. Every
+  ;; row is in the index either way, so none is hidden; what a shared key
+  ;; means is the caller's to say.
+  (func rebuild_indexes ((Memory * m) (const uint8_t * key)
+                         (func indexes ((void * mm)) (out void))
+                         (func remap ((void * c) (Pointer * p)) (out void))) (out int64_t)
+    (let ((Truncation t))
+      (set ($ t m) m)
+      (set ($ t key) key)
+      (set ($ t remap) remap)
+      (set ($ t reclaim) 0)
+      (set ($ t twice) 0)
+      (trunc_run (aof t) indexes)
+      (return ($ t twice))))
 
   ;; ==================================================================
   ;; The singleton registry -- the rest of Globals: the store's two
@@ -8149,6 +9349,7 @@
            (iupd    (INTERN (CONCATENATE 'STRING sname "_update")))
            (idel    (INTERN (CONCATENATE 'STRING sname "_delete")))
            (itrunc  (INTERN (CONCATENATE 'STRING sname "_truncate")))
+           (iremap  (INTERN (CONCATENATE 'STRING sname "_remap")))
            ;; a 20-byte digest of the table's SQL name, derived in Lisp.
            ;; DIVERGENCE: the real engine uses SHA-1; equality and
            ;; stability are all the engine ever asks of it.
@@ -8282,13 +9483,19 @@
         (func ,idel ((Memory * m) (,name * row)) (out void)
           (online_delete m (cast (BaseTable *) row)))
 
+        ;; one row's keys, for a rebuild of the table's indexes: the row
+        ;; read and handed to its own map(), whose every bt_map files the
+        ;; key with the rebuild (trunc_take)
+        (func ,iremap ((void * mm) (Pointer * p)) (out void)
+          (let ((,name row))
+            (set ($ row pointer) (cof p))
+            (read_row (cast (Memory *) mm) (cast (BaseTable *) (aof row)))
+            (($ row map) mm)))
+
+        ;; the dead rows freed and the indexes rebuilt, in one hold and
+        ;; beside whoever else is at work: "TRUNCATE BESIDE OTHER SESSIONS"
         (func ,itrunc ((Memory * m)) (out size_t)
-          ;; the rows first, then the indexes over them, as the original
-          ;; truncate<T> orders it
-          (let ((size_t rows . #'(truncate_key m (,kname))))
-            (if (!= ($ ,hooksvar on_truncate) nil)
-                (($ ,hooksvar on_truncate) (cast (void *) m)))
-            (return rows))))))
+          (return (truncate_table m (,kname) ($ ,hooksvar on_truncate) ,iremap))))))
 
   ;; ==================================================================
   ;; defindex -- the index tier's counterpart to deftable. Where the C++
@@ -8394,7 +9601,7 @@
            (dounmap  (INTERN (CONCATENATE 'STRING iname "_do_unmap")))
            (dotrunc  (INTERN (CONCATENATE 'STRING iname "_do_truncate")))
            (rebuildcb (INTERN (CONCATENATE 'STRING iname "_rebuild_row")))
-           (tcur     (INTERN (CONCATENATE 'STRING tname "_cursor")))
+           (rebuildme (INTERN (CONCATENATE 'STRING iname "_rebuild_index")))
            (icur     (INTERN (CONCATENATE 'STRING iname "_cursor")))
            (ieq      (INTERN (CONCATENATE 'STRING iname "_equal")))
            (ieqfirst (INTERN (CONCATENATE 'STRING iname "_equal_first")))
@@ -8497,39 +9704,35 @@
                     (bt_unmap_multi (aof ,idxname) ks ($ (-> r pointer) address))))))
 
         ;; the rebuild's row hand: THIS index only -- domap chains the
-        ;; other indexes' hooks, and each of them rebuilds itself. A row
-        ;; the tree REFUSES -- a UNIQUE key the rows already hold twice
-        ;; -- is counted for the caller (u, when it is not nil) rather
-        ;; than thrown: this runs inside a cursor's callback window, and
-        ;; an exception out of one would leave the streams guard behind.
+        ;; other indexes' hooks, and each of them rebuilds itself
         ,@(IF (= nlev 1)
-              `((func ,rebuildcb ((void * u) (,table * r)) (out bool)
-                  (try (bt_map (aof ,idxname) ,(FUNCALL rowkey (FIRST cols)) ($ (-> r pointer) address))
-                       (catch ((const IndexException & e))
-                         (cast void e)
-                         (if (!= u nil)
-                             (set (cof (cast (int64_t *) u)) (+ (cof (cast (int64_t *) u)) 1)))))
-                  (return #t)))
-              `((func ,rebuildcb ((void * u) (,table * r)) (out bool)
-                  (let ((int64_t ks [8]))
+              `((func ,rebuildcb ((void * mm) (Pointer * p)) (out void)
+                  (let ((,table row)
+                        (,table * r . #'(aof row)))
+                    (set ($ row pointer) (cof p))
+                    (read_row (cast (Memory *) mm) (cast (BaseTable *) (aof row)))
+                    (bt_map (aof ,idxname) ,(FUNCALL rowkey (FIRST cols)) ($ (-> r pointer) address)))))
+              `((func ,rebuildcb ((void * mm) (Pointer * p)) (out void)
+                  (let ((,table row)
+                        (,table * r . #'(aof row))
+                        (int64_t ks [8]))
+                    (set ($ row pointer) (cof p))
+                    (read_row (cast (Memory *) mm) (cast (BaseTable *) (aof row)))
                     ,@(LOOP FOR c IN cols FOR i FROM 0
                             COLLECT `(set (nth ,i ks) ,(FUNCALL rowkey c)))
-                    (try (bt_map_multi (aof ,idxname) ks ($ (-> r pointer) address))
-                         (catch ((const IndexException & e))
-                           (cast void e)
-                           (if (!= u nil)
-                               (set (cof (cast (int64_t *) u)) (+ (cof (cast (int64_t *) u)) 1))))))
-                  (return #t))))
+                    (bt_map_multi (aof ,idxname) ks ($ (-> r pointer) address))))))
+        (func ,rebuildme ((void * mm)) (out void)
+          (cast void mm)
+          (trunc_index (aof ,idxname)))
 
         ;; a truncate is the one moment the table is at its smallest, so
-        ;; the index is not swept there but REBUILT -- storage dropped
-        ;; wholesale, survivors mapped into a fresh tree. See
-        ;; bt_drop_storage for what sweeping could never reclaim.
+        ;; the index is not swept there but REBUILT, beside itself and in
+        ;; one move with the table's others: it names itself, and
+        ;; truncate_table does the rest
         (func ,dotrunc ((void * mm)) (out void)
           (if (!= ($ ,prevvar on_truncate) nil)
               (($ ,prevvar on_truncate) mm))
-          (bt_drop_storage (aof ,idxname) (cast (Memory *) mm))
-          (,tcur (cast (Memory *) mm) nil ,rebuildcb))
+          (trunc_index (aof ,idxname)))
 
         ;; answers 1 when the STORE met this index for the first time:
         ;; its catalogue row was just created, and whatever rows the
@@ -8566,22 +9769,14 @@
                   (set ,regvar 1)))
             (return fresh)))
 
-        ;; the tree over the rows already there: storage dropped, then
-        ;; one table walk maps every row into a fresh tree. What the
-        ;; truncate hook does for the whole chain, for THIS index alone.
-        ;; Exclusive for the walk -- the callback writes nodes and keys,
-        ;; and the table cursor's own shared guard nests under this one
-        ;; as a no-op. Answers how many rows the tree refused: 0 is a
-        ;; complete index; anything else is a UNIQUE key the table
-        ;; already holds twice, and the caller decides what that means.
+        ;; the index over the rows already there: what the truncate hook
+        ;; does for the whole chain, for THIS index alone, and no row freed.
+        ;; It stands when this returns, whatever becomes of the transaction.
+        ;; Answers how many rows share a UNIQUE key with another: 0 is an
+        ;; index as it should be; every row is in it either way, and the
+        ;; caller decides what a shared key means.
         (func ,irebuild ((Memory * m)) (out int64_t)
-          (let ((int64_t refused . 0))
-            (bt_drop_storage (aof ,idxname) m)
-            (set tl_want_shared 0)
-            (letin* ((streams (Streams m)))
-              (,tcur m (cast (void *) (aof refused)) ,rebuildcb)
-              (cast void 0))
-            (return refused)))
+          (return (rebuild_indexes m (,tablekeyfn) ,rebuildme ,rebuildcb)))
 
         ;; the full row walk descends every level by itself
         (func ,icur ((Memory * m) (void * user)

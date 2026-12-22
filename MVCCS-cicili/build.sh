@@ -227,3 +227,17 @@ for knob in "" MVCCS_TAIL_HINT=0 MVCCS_LOG_INDEX=0 STORE_MAP=1; do
   env $knob LD_LIBRARY_PATH="$LIBDIR" "$HERE/tail_check"
   env $knob LD_LIBRARY_PATH="$LIBDIR" "$HERE/tail_check" reopen
 done
+
+# A VACUUM BESIDE OTHER SESSIONS, and one that does not finish
+# (mvccs-lib.cicili, "TRUNCATE BESIDE OTHER SESSIONS"): what everybody else
+# sees of a table while its dead rows are freed and its indexes rebuilt; one
+# rolled back, one refused memory at each of its requests, one killed. On the
+# mapped store, which the server and cocolog open, on the file store, and
+# with every index a tree.
+"$CXX" -O3 -std=c++17 "$HERE/vacuum-check.cpp" -o "$HERE/vacuum_check" \
+  -I"$HERE" -I"$INCDIR" \
+  -L"$LIBDIR" -lMVCCS -lCore -lStreamIO -lpthread -Wl,-rpath,"$LIBDIR"
+STORE_MAP=1 LD_LIBRARY_PATH="$LIBDIR" "$HERE/vacuum_check"
+STORE_MAP=1 MVCCS_LOG_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/vacuum_check"
+LD_LIBRARY_PATH="$LIBDIR" "$HERE/vacuum_check"
+STORE_MAP=1 LD_LIBRARY_PATH="$LIBDIR" "$HERE/vacuum_check" kill

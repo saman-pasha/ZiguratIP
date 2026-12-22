@@ -28,8 +28,8 @@ Everything here was read out of the sources at `MVCCS/` as of commit
   (staged, uncommitted) state+lock and an *offline* (committed) state+lock
   in the hexmap; and in the data file the staging time, owning
   transaction id, owning query id, a `reference_address` linking an
-  update's new version back to the version it supersedes (and a SNAPSHOT
-  reader forward through the chain), and the two commit stamps
+  update's new version back to the version it supersedes, and the two
+  commit stamps
   `create_time` / `modify_time`. On a *settled superseded* version the
   query id field carries a second meaning: commit stamps the successor's
   address into it (`stamp_successor`), and `row_latest` follows those
@@ -173,10 +173,12 @@ Five levels, decided per row against hexmap state then control block:
   `_check_lock` for whoever holds the row. A scan that finds a row
   changed under it rolls the transaction back to the statement's start
   and rewalks the whole hash key.
-* SNAPSHOT: follows the `reference_address` chain backwards until it
-  finds the version alive at the *transaction's* `init_time` — reads
-  never block and never lock; deleted versions are still shown when the
-  delete postdates the snapshot.
+* SNAPSHOT: `_read_committed`'s question asked as of the *transaction's*
+  `init_time` — each version by its own lifetime, so exactly one of a
+  row's versions answers. Reads never block and never lock; deleted
+  versions are still shown when the delete postdates the snapshot. (Through
+  1.0.4 a scan went back along the `reference_address` chain from the newest
+  version instead, which met a row twice, or a version TRUNCATE had taken.)
 
 `_visible` answers for one record (an index asking); `_cursor` applies
 the same rules while walking every record of a hash key, page by page,
@@ -209,11 +211,15 @@ chunk by chunk, handing the streams back around each callback.
   (rollback leaves free space mid-page).
 
 ### TRUNCATE — the one reclaimer
-`truncate(hash_key)`: collect every *settled* dead row (offline DELETED,
-online NONE/no lock) via `_dead_pointers` — collected in full before any
-`_free`, because `_free` mutates what the walk stands on — then free
-them all. `truncate<T>()` also runs `T::truncate_indexes()`. This is the
-operation that spends point-in-time readability for space.
+`truncate<T>()` is `truncate_table`: under one exclusive hold, read every
+record of the table, rebuild each index `T::truncate_indexes()` names over
+the rows that stay, beside itself, move each over with one write, and only
+then free the *settled* dead rows that no open statement or snapshot reads
+(offline DELETED or UPDATED, online NONE/no lock). Nothing of it is staged.
+`truncate_key(hash_key)` is the rows alone, for a caller that has the store
+to itself: collected in full via `_dead_pointers` before any `_free`,
+because `_free` mutates what the walk stands on. This is the operation that
+spends point-in-time readability for space.
 
 ### DBA plumbing
 `dba_pagefiles` / `dba_pointers` (raw store dumps for the Memory Viewer),

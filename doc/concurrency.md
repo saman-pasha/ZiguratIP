@@ -67,7 +67,7 @@ more like it.
 | `READ UNCOMMITTED` | takes rows as it finds them, staged or not |
 | `READ COMMITTED` | takes the version of every row that was current when the statement began, and waits for nobody |
 | `REPEATABLE READ` | marks the rows it reads, and restarts the query if one changed underneath |
-| `SNAPSHOT` | follows each row back to the version that was current when the transaction began |
+| `SNAPSHOT` | takes the version of every row that was current when the transaction began, and waits for nobody |
 | `SERIALIZABLE` | one transaction at a time, server wide |
 
 ### READ COMMITTED does not wait, and that matters
@@ -212,8 +212,9 @@ enough therefore has no way back, which makes reading a NULL column the more
 urgent of the two bugs.
 
 `TRUNCATE` frees only rows that are committed as deleted and that no running
-transaction can still be entitled to; live rows are untouched. It is therefore
-safe against a table in use, and is a vacuum rather than an emptying — see
+statement or snapshot is still entitled to; live rows are untouched. It is safe
+against a table in use, since 1.0.5 for its indexes too, and is a vacuum rather
+than an emptying — see
 `doc/truncate.md`. **An application that rewrites rows needs to run it on a
 schedule.** The freed space returns to the allocator's free list for reuse; the
 file does not shrink.
@@ -271,6 +272,15 @@ should be fixed before anything else in this file is touched.
   transaction.** Two scans in one transaction can see different states of the
   store, which is what the level means; a transaction that needs one view
   throughout is asking for `SNAPSHOT` or `REPEATABLE READ`.
+* **A range read through an index can end early beside a writer.** A cursor over
+  a tree gives the store back around each row's callback. If another session's
+  insert splits the very node it stands in while it is out, its walk ends where
+  the node was cut and says nothing: 64 rows of 100 in the case that showed it.
+  It is the range cursors alone (`<`, `<=`, `>`, `>=`, `!=`, and a walk of the
+  whole index) on an index kept as a tree — a `UNIQUE` or a composite one, or
+  any under `MVCCS_LOG_INDEX=0`. An equality, a scan of the table and a range
+  over any other index are not touched by it, and no `TRUNCATE` is needed for it.
+  Not fixed.
 * **`_offline_update` is outside MVCC.** It rewrites a row in place rather than
   writing a new version, so a reader holding an older statement sees the new
   bytes. It is for metadata that is true the moment it is written — an index's

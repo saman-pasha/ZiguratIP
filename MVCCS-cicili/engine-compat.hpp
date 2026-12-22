@@ -339,10 +339,17 @@ struct EngineMemoryHandle {
   template <typename T> void online_insert (T& o) { ::online_insert(m, T::hash_key, &o); }
   template <typename T> void online_update (T& oldr, T& newr) { ::online_update(m, T::hash_key, &oldr, &newr); }
   template <typename T> void online_delete (T& o) { ::online_delete(m, &o); }
+  // T::truncate_indexes names the table's indexes to the engine, which
+  // rebuilds them in the hold it frees the dead rows in
   template <typename T> size_t truncate () {
-    size_t n = ::truncate_key(m, T::hash_key);
-    T::truncate_indexes();
-    return n;
+    return ::truncate_table(m, T::hash_key,
+                            [] (void*) { T::truncate_indexes(); },
+                            [] (void* mm, Pointer* p) {
+                              T row;
+                              row.pointer = *p;
+                              ::read_row((Memory*)mm, &row);
+                              row.map(nullptr);
+                            });
   }
 
   void begin_transaction ()    { ::begin_transaction(m); }

@@ -74,13 +74,38 @@ Both kinds of dead version, not just the obvious one:
   transaction therefore reclaim nothing — the truncate has to come after the
   commit, in a later transaction.
 - **Rows a running transaction holds.** Anything under a lock is left alone.
-- **Index storage — in the C++ engine.** Its indexes keep their own pages
-  under their own keys, and truncating the table only unlinks the dead value
-  entries; the keys and nodes of every id the table ever held stay. The
-  Cicili engine (`MVCCS-cicili/`) goes further: a truncate is the one moment
-  the table is at its smallest, so each of its indexes is REBUILT there —
-  storage dropped wholesale, pages handed back to the allocator, and the
-  surviving rows mapped into a fresh tree.
+- **Versions somebody may still read.** A statement that is under way, and a
+  `SNAPSHOT` transaction that is open, read the store as of the moment they
+  began. A version that died after that moment is kept for them, and the next
+  truncate takes it.
+
+## Its indexes are rebuilt
+
+A truncate is the one moment the table is at its smallest, so each of its
+indexes is built again over the rows that are left: on fresh pages, whole,
+beside the index it replaces, which goes back to the allocator afterwards. Keys
+the table no longer holds go with it.
+
+## Beside other sessions
+
+Since 1.0.5 a table can be truncated while other sessions read and write it.
+
+- **They wait for it.** The whole of it runs under the store's one guard: a
+  session meets the table as it was or as it is, never in between. The wait is
+  the rebuild, which is a fraction of a second for a hundred thousand rows.
+- **It stands when it returns.** Nothing a truncate does belongs to the
+  transaction it ran in, so a rollback after it undoes none of it, and a
+  process that dies in the middle leaves each index as it was or as it is.
+- **What others have in hand is not lost.** A row another transaction has
+  inserted, updated or deleted and not committed is in the rebuilt indexes, and
+  is right there whichever way that transaction ends.
+- **A cursor that was part way through goes on.** It finishes over the pages it
+  began in, which are kept until it does.
+
+Through 1.0.4 none of that held. Every read through an index of the table found
+nothing until the truncating transaction committed, and a truncate that was
+rolled back, or whose client went away first, left the indexes empty for good:
+see `MVCCS-cicili/README.md`, "TRUNCATE beside other sessions".
 
 ## When to run it
 
@@ -105,9 +130,14 @@ almost certainly where an unexplained slowdown is coming from.
 
 ## What it costs
 
-The store cannot be rolled back to a time before the truncate for the rows it
-reclaimed — that is the whole trade. `rollback_transaction_to` and the snapshot
-isolation level both read old row versions, and the reclaimed ones are gone.
+The store cannot be read back to a time before the truncate for the rows it
+reclaimed — that is the whole trade. Nobody who was reading them loses them (see
+above); nobody can ask for them afterwards.
+
+Everybody else waits while the indexes are rebuilt. Measured on a Linux box with
+four processors, a table of 100 000 rows with four indexes takes 0.25 to 0.39
+seconds (1.1 to 1.5 through 1.0.4). It is the rows that stay which cost: 100 000
+dead ones side by side go in 0.05 seconds (3.7 through 1.0.4).
 
 The file does not shrink. Pages are returned to the allocator rather than to the
 filesystem, so the space is reused by the next insert instead of being handed
