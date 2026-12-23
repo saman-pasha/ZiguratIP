@@ -1045,9 +1045,12 @@
   ;; nonzero while this thread's cursors pass by the rows another transaction
   ;; has in hand, until the transaction's end: engine_skip_held
   (thread-local) (var int tl_skip_held . 0)
+  ;; and while its TRUNCATEs settle the forks they find: engine_settle_forks
+  (thread-local) (var int tl_settle_forks . 0)
 
   (func transaction_reset ((Transaction * t)) (out void)
     (set tl_skip_held 0)
+    (set tl_settle_forks 0)
     ;; The version clock, not the wall clock -- SNAPSHOT compares init_time
     ;; against create_time/modify_time stamps.
     (set (-> t init_time) (version_time))
@@ -9221,12 +9224,70 @@
   ;; every one it added.
   ;; ==================================================================
 
+  ;; ==================================================================
+  ;; A ROW AN OLDER RELEASE DOUBLED (1.2.0)
+  ;;
+  ;; Through 1.0.8 two sessions that updated one row at once both made a new
+  ;; version from the one they had read, and both were live from then on: one
+  ;; row, twice in every answer. And two that inserted one UNIQUE key at once
+  ;; were both let in. 1.0.9 makes neither, and could not tell which of those
+  ;; that stand is right. A TRUNCATE reads every record of its table, so it is
+  ;; the one to say so (engine_truncate_found).
+  ;;
+  ;; A FORK IS SURE WHERE THE OLD VERSION STILL STANDS. Every version names the
+  ;; one it was made from, so the live rows whose roads back meet at one
+  ;; superseded version are versions of one row, whatever has become of their
+  ;; columns since. The address alone proves nothing: a freed version's place
+  ;; is given to the next row of the table, and in a healthy store hundreds of
+  ;; live rows name an address some stranger has now. But whoever names a
+  ;; version that was freed was born before its place was given away, and so
+  ;; before the stranger (fork_child).
+  ;;
+  ;; THE PROOF IS KEPT. The version where the roads meet is freed by no TRUNCATE
+  ;; while two of its rows live; each is made to name it directly, so the
+  ;; versions between can go.
+  ;;
+  ;; NOTHING IS ENDED BUT ON A WORD. engine_settle_forks(1) has this
+  ;; transaction's TRUNCATEs keep, of each fork, the version committed last --
+  ;; what the row would be had the second session waited -- and delete the
+  ;; others, as a DELETE of the same transaction: its commit, rollback and
+  ;; standby are a DELETE's. A fork of which another transaction has a version
+  ;; in hand is left for the next time.
+  ;;
+  ;; ROWS THAT SHARE A UNIQUE KEY are only counted, and by which index. Most
+  ;; are two rows and not one: both sessions meant theirs, and which of them
+  ;; should have another key is not in the store.
+  ;; ==================================================================
+
   ;; one row of the table, as its record says
   (struct TruncRow
     (member int64_t address)
     (member int64_t born)
     (member int64_t died)              ;; dead, and somebody may still read it
-    (member int flying))               ;; in an open transaction's hands
+    (member int flying)                ;; in an open transaction's hands
+    (member int fork))                 ;; the fork it is a version of, -1 none
+
+  ;; a live row that was made from another, or a superseded version
+  (struct TruncVersion
+    (member int64_t address)
+    (member int64_t from)              ;; the address it names
+    (member int64_t created)
+    (member int64_t ended)
+    (member int live)
+    (member int held)                  ;; by a transaction that is open
+    (member int64_t dead)              ;; its place among those to be freed, -1
+    (member int64_t row)               ;; its place among the rows, -1
+    (member int64_t up)                ;; the version it was made from, -1
+    (member int64_t owner)             ;; the live row that came by first, -1
+    (member int fork))
+  (@define (code "truncversions_t std::vector<TruncVersion>"))
+
+  (struct TruncFork
+    (member int64_t top)               ;; where the roads meet
+    (member int64_t keep)              ;; the version committed last
+    (member int64_t count)
+    (member int held))
+  (@define (code "truncforks_t std::vector<TruncFork>"))
   (@define (code "truncrows_t std::vector<TruncRow>"))
 
   (struct TruncKey
@@ -9245,6 +9306,7 @@
     (member logaddrs_t old)
     (member FreeEntry * spans)
     (member int64_t root)
+    (member int64_t shared)            ;; rows whose UNIQUE key another has too
     (member int building))
   (@define (code "truncindexes_t std::vector<TruncIndex *>"))
 
@@ -9254,7 +9316,11 @@
     (member func remap ((void * c) (Pointer * p)) (out void))
     (member int reclaim)
     (member int64_t horizon)
+    (member func remove ((void * c) (Pointer * p)) (out void))   ;; a row's DELETE
     (member int64_t twice)             ;; live rows a UNIQUE key is shared by
+    (member int64_t ended)             ;; versions of a fork deleted
+    (member truncversions_t versions)
+    (member truncforks_t forks)
     (member truncrows_t rows)
     (member pointers_t dead)
     (member truncindexes_t idxs))
@@ -9291,6 +9357,7 @@
       (set (-> x idx) idx)
       (set (-> x spans) nil)
       (set (-> x root) -1)
+      (set (-> x shared) 0)
       (set (-> x building) 0)
       (($ (-> tl_truncation idxs) push_back) x)))
 
@@ -9306,6 +9373,234 @@
                 (($ (-> x rows) push_back) (- (cast int64_t (($ (-> t rows) size))) 1))
                 (return)))))))
 
+  ;; the record at P, where it may be one side of a fork
+  (func trunc_version ((Truncation * t) (const Pointer * p) (const Control * c)) (out void)
+    (let ((TruncVersion v))
+      (set ($ v live) (? (== (-> c offline_state) ROW_INSERTED) 1 0))
+      (if (and (== ($ v live) 0)
+               (or (!= (-> c offline_state) ROW_UPDATED) (!= (-> c online_state) ROW_NONE)))
+          (return))
+      (if (and (== ($ v live) 1) (< (-> c reference_address) 0)) (return))
+      (set ($ v address) (-> p address))
+      (set ($ v from) (-> c reference_address))
+      (set ($ v created) (cast int64_t (-> c create_time)))
+      (set ($ v ended) (cast int64_t (-> c modify_time)))
+      (set ($ v held) (? (or (!= (-> c online_state) ROW_NONE) (!= (-> c online_lock) LOCK_NONE)) 1 0))
+      (set ($ v dead) -1)
+      (set ($ v row) -1)
+      (set ($ v up) -1)
+      (set ($ v owner) -1)
+      (set ($ v fork) -1)
+      (($ (-> t versions) push_back) v)))
+
+  (func trunc_version_cmp ((const void * a) (const void * b)) (out int)
+    (let ((const TruncVersion * x . #'(cast (const TruncVersion *) a))
+          (const TruncVersion * y . #'(cast (const TruncVersion *) b)))
+      (return (? (< (-> x address) (-> y address)) -1 (? (> (-> x address) (-> y address)) 1 0)))))
+
+  ;; the place of the version at ADDRESS among the sorted ones, -1 for none
+  (func trunc_version_at ((const TruncVersion * vs) (size_t n) (int64_t address)) (out int64_t)
+    (let ((size_t lo . 0)
+          (size_t hi . n))
+      (while (< lo hi)
+        (let ((size_t mid . #'(/ (+ lo hi) 2)))
+          (if (< ($ (nth mid vs) address) address)
+              (set lo (+ mid 1))
+            (set hi mid))))
+      (if (and (< lo n) (== ($ (nth lo vs) address) address))
+          (return (cast int64_t lo)))
+      (return -1)))
+
+  ;; when a version came to be: one made and superseded in one transaction has
+  ;; no birth of its own, and is as old as that commit
+  (func version_birth ((const TruncVersion * v)) (out int64_t)
+    (return (? (!= (-> v created) 0) (-> v created) (-> v ended))))
+
+  ;; whether C, which names OLD's address, was made from OLD and not from
+  ;; whoever had the place before it: that one was freed after C was born
+  (func fork_child ((const TruncVersion * c) (const TruncVersion * old)) (out bool)
+    (if (!= (-> old live) 0) (return #f))
+    (if (!= (-> old created) 0)
+        (return (> (version_birth c) (-> old created))))
+    (return (>= (version_birth c) (-> old ended))))
+
+  ;; the one of two versions of a row that was committed last; where one
+  ;; UPDATE has met both, whose road was the later one before it
+  (func fork_later ((const TruncVersion * vs) (int64_t a) (int64_t b)) (out int64_t)
+    (let ((int64_t x . a) (int64_t y . b))
+      (while (and (>= x 0) (and (>= y 0) (!= x y)))
+        (let ((int64_t bx . #'(version_birth (aof (nth x vs))))
+              (int64_t by . #'(version_birth (aof (nth y vs)))))
+          (if (> bx by) (return a))
+          (if (< bx by) (return b)))
+        (set x ($ (nth x vs) up))
+        (set y ($ (nth y vs) up)))
+      (return (? (> a b) a b))))
+
+  ;; THE TABLE'S FORKS, from its versions: each live row's road back is walked
+  ;; to the first version another has passed. Every version is passed once
+  (func forks_find ((Truncation * t)) (out void)
+    (let ((TruncVersion * vs . #'(($ (-> t versions) data)))
+          (size_t n . #'(($ (-> t versions) size))))
+      (if (< n 3) (return))
+      (qsort (cast (void *) vs) n (sizeof TruncVersion) trunc_version_cmp)
+      (for ((size_t i . 0)) (< i n) ((++ i))
+        (if (== ($ (nth i vs) live) 0) continue)
+        (let ((int64_t row . #'(cast int64_t i))
+              (int64_t c . #'(cast int64_t i))
+              (bool walking . #t))
+          (while walking
+            (set walking #f)
+            (let ((int64_t p . #'(trunc_version_at vs n ($ (nth c vs) from))))
+              (if (and (>= p 0) (fork_child (aof (nth c vs)) (aof (nth p vs))))
+                  (block
+                    (set ($ (nth c vs) up) p)
+                    (if (< ($ (nth p vs) owner) 0)
+                        (block
+                          (set ($ (nth p vs) owner) row)
+                          (set c p)
+                          (set walking #t))
+                      (let ((int64_t other . #'($ (nth p vs) owner)))
+                        (if (< ($ (nth other vs) fork) 0)
+                            (let ((TruncFork f))
+                              (set ($ f top) p)
+                              (set ($ f keep) other)
+                              (set ($ f count) 1)
+                              (set ($ f held) ($ (nth other vs) held))
+                              (set ($ (nth other vs) fork) (cast int (($ (-> t forks) size))))
+                              (($ (-> t forks) push_back) f)))
+                        (let ((int at . #'($ (nth other vs) fork))
+                              (TruncFork * f . #'(+ (($ (-> t forks) data)) at)))
+                          (set ($ (nth row vs) fork) at)
+                          (set (-> f count) (+ (-> f count) 1))
+                          (if (!= ($ (nth row vs) held) 0) (set (-> f held) 1))
+                          (set (-> f keep) (fork_later vs (-> f keep) row))
+                          ;; the older of two meetings is where all of them meet
+                          (if (< (version_birth (aof (nth p vs)))
+                                 (version_birth (aof (nth (-> f top) vs))))
+                              (set (-> f top) p)))))))))))
+      (let ((TruncRow * rows . #'(($ (-> t rows) data))))
+        (for ((size_t i . 0)) (< i n) ((++ i))
+          (if (and (>= ($ (nth i vs) fork) 0) (>= ($ (nth i vs) row) 0))
+              (set ($ (nth ($ (nth i vs) row) rows) fork) ($ (nth i vs) fork)))))))
+
+  ;; version V is not among those to be freed
+  (func fork_spare ((Truncation * t) (int64_t v)) (out void)
+    (let ((TruncVersion * vs . #'(($ (-> t versions) data)))
+          (Pointer * dead . #'(($ (-> t dead) data)))
+          (int64_t at . 0))
+      (set at ($ (nth v vs) dead))
+      (if (>= at 0) (set ($ (nth at dead) address) -1))))
+
+  ;; NO TRUNCATE FREES THE PROOF. Each of a fork's rows names the version where
+  ;; their roads meet, and that one stays; where somebody may still read one of
+  ;; the versions between, all of them stay as they are
+  (func forks_keep ((Truncation * t)) (out void)
+    (let ((TruncVersion * vs . #'(($ (-> t versions) data)))
+          (TruncFork * forks . #'(($ (-> t forks) data)))
+          (Pointer * dead . #'(($ (-> t dead) data)))
+          (size_t n . #'(($ (-> t versions) size))))
+      (if (== (($ (-> t forks) size)) 0) (return))
+      (for ((size_t i . 0)) (< i n) ((++ i))
+        (let ((int at . #'($ (nth i vs) fork)))
+          (if (< at 0) continue)
+          (let ((int64_t top . #'($ (nth at forks) top))
+                (bool free . #t)
+                (int64_t c . #'($ (nth i vs) up)))
+            (while (and (>= c 0) (!= c top))
+              (if (< ($ (nth c vs) dead) 0) (set free #f))
+              (set c ($ (nth c vs) up)))
+            (if free
+                (if (!= ($ (nth i vs) from) ($ (nth top vs) address))
+                    (let ((int64_t to . #'($ (nth top vs) address)))
+                      ;; the one field of its control that changes
+                      (stream_put (-> (-> t m) data_io) (+ ($ (nth i vs) address) 24)
+                                  (cast (const uint8_t *) (aof to)) 8)))
+              (block
+                (set c ($ (nth i vs) up))
+                (while (and (>= c 0) (!= c top))
+                  (fork_spare t c)
+                  (set c ($ (nth c vs) up)))))
+            (fork_spare t top))))
+      ;; what is left of those to be freed, in their order
+      (let ((size_t kept . 0)
+            (size_t dn . #'(($ (-> t dead) size))))
+        (for ((size_t i . 0)) (< i dn) ((++ i))
+          (if (>= ($ (nth i dead) address) 0)
+              (block
+                (set (nth kept dead) (nth i dead))
+                (set kept (+ kept 1)))))
+        (($ (-> t dead) resize) kept))))
+
+  ;; and settles them, where it was asked to: all but the last committed of each
+  ;; deleted, in this thread's transaction
+  (func forks_settle ((Truncation * t)) (out void)
+    (if (or (== tl_settle_forks 0) (== (-> t remove) nil)) (return))
+    (let ((size_t n . #'(($ (-> t versions) size)))
+          (TruncVersion * vs . #'(($ (-> t versions) data)))
+          (TruncFork * forks . #'(($ (-> t forks) data))))
+      (for ((size_t i . 0)) (< i n) ((++ i))
+        (let ((const TruncVersion * v . #'(aof (nth i vs))))
+          (if (< (-> v fork) 0) continue)
+          (let ((const TruncFork * f . #'(aof (nth (-> v fork) forks))))
+            (if (or (!= (-> f held) 0) (== (-> f keep) (cast int64_t i))) continue)
+            (let ((Pointer p . #'(pointer_at (-> t m) (-> t key) (-> v address)))
+                  (int64_t before . tl_rows_written))
+              ((-> t remove) (cast (void *) (-> t m)) (aof p))
+              (set (-> t ended) (+ (-> t ended) (- tl_rows_written before)))))))))
+
+  ;; WHAT THIS THREAD'S LAST TRUNCATE FOUND: how many rows stand in more than
+  ;; one version and in how many, how many of those it has deleted, and how
+  ;; many rows have a UNIQUE key another has too, by which index
+  (thread-local) (var int64_t tl_found_forks . 0)
+  (thread-local) (var int64_t tl_found_versions . 0)
+  (thread-local) (var int64_t tl_found_ended . 0)
+  (thread-local) (var int64_t tl_found_shared . 0)
+  (thread-local) (var char tl_found_by [160])
+
+  (func found_clear () (out void)
+    (set tl_found_forks 0)
+    (set tl_found_versions 0)
+    (set tl_found_ended 0)
+    (set tl_found_shared 0)
+    (set (nth 0 tl_found_by) (cast char 0)))
+
+  (func found_note ((const Truncation * t)) (out void)
+    (set tl_found_forks (cast int64_t (($ (-> t forks) size))))
+    (let ((const TruncFork * forks . #'(($ (-> t forks) data))))
+      (for ((size_t i . 0)) (< i (($ (-> t forks) size))) ((++ i))
+        (set tl_found_versions (+ tl_found_versions ($ (nth i forks) count)))))
+    (set tl_found_ended (-> t ended))
+    (for ((size_t i . 0)) (< i (($ (-> t idxs) size))) ((++ i))
+      (let ((const TruncIndex * x . #'(nth i (-> t idxs)))
+            (size_t at . #'(strlen tl_found_by)))
+        (if (== (-> x shared) 0) continue)
+        (set tl_found_shared (+ tl_found_shared (-> x shared)))
+        (snprintf (+ tl_found_by at) (- 160 at) "%s%s"
+                  (? (== at 0) "" ", ") (? (== (-> (-> x idx) name) nil) "an index" (-> (-> x idx) name))))))
+
+  ;; it in words, into TEXT: 0 where it found nothing to say
+  (func engine_truncate_found ((char * text) (size_t cap)) (out int)
+    (let ((int n . 0))
+      (if (> cap 0) (set (nth 0 text) (cast char 0)))
+      (if (> tl_found_forks 0)
+          (if (== tl_found_ended (- tl_found_versions tl_found_forks))
+              (set n (snprintf text cap "%lld row(s) stood in %lld versions, made by a release before 1.0.9: the one committed last is kept, the %lld other(s) deleted"
+                               (cast llong tl_found_forks) (cast llong tl_found_versions) (cast llong tl_found_ended)))
+            (set n (snprintf text cap "%lld row(s) stand in %lld versions, made by a release before 1.0.9 for two sessions that updated one row at once; %lld deleted. engine_settle_forks(1) before a TRUNCATE keeps of each the one committed last"
+                             (cast llong tl_found_forks) (cast llong tl_found_versions) (cast llong tl_found_ended)))))
+      (if (and (> tl_found_shared 0) (< (cast size_t n) cap))
+          (snprintf (+ text n) (- cap (cast size_t n)) "%s%lld row(s) have a UNIQUE key another row has too (%s): change or delete one of each"
+                    (? (> n 0) "; " "") (cast llong tl_found_shared) tl_found_by))
+      (return (? (or (> tl_found_forks 0) (> tl_found_shared 0)) 1 0))))
+
+  ;; 1: this thread's TRUNCATEs settle the forks they find, until its transaction
+  ;; ends or 0 is said; answers what it was
+  (func engine_settle_forks ((int on)) (out int)
+    (let ((int was . tl_settle_forks))
+      (set tl_settle_forks (? (== on 0) 0 1))
+      (return was)))
+
   ;; one record of the table: dead and taken, or a row its indexes name
   (func trunc_record ((void * c) (Pointer * p) (int online) (int offline)) (out void)
     (cast void online)
@@ -9318,7 +9613,9 @@
       (set ($ r address) (-> p address))
       (set ($ r born) (cast int64_t ($ ctl create_time)))
       (set ($ r died) 0)
+      (set ($ r fork) -1)
       (set ($ r flying) (? (!= ($ ctl online_state) ROW_NONE) 1 0))
+      (if (== (-> t reclaim) 1) (trunc_version t p (aof ctl)))
       (if (== ($ r flying) 0)
           (block
             ;; a record that holds nothing anybody may see
@@ -9329,10 +9626,20 @@
                   (if (and (== ($ ctl online_lock) LOCK_NONE)
                            (<= ($ r died) (-> t horizon)))
                       (block
-                        (if (== (-> t reclaim) 1) (($ (-> t dead) push_back) (cof p)))
+                        (if (== (-> t reclaim) 1)
+                            (block
+                              (if (== ($ ctl offline_state) ROW_UPDATED)
+                                  (let ((TruncVersion * v . #'(+ (($ (-> t versions) data)) (- (($ (-> t versions) size)) 1))))
+                                    (set (-> v dead) (cast int64_t (($ (-> t dead) size))))))
+                              (($ (-> t dead) push_back) (cof p))))
                         (return)))
                   (if (<= ($ r died) 0) (set ($ r died) 1))))))
       (if (== (($ (-> t idxs) size)) 0) (return))
+      ;; the version filed for this record, if one was
+      (if (> (($ (-> t versions) size)) 0)
+          (let ((TruncVersion * v . #'(+ (($ (-> t versions) data)) (- (($ (-> t versions) size)) 1))))
+            (if (== (-> v address) (-> p address))
+                (set (-> v row) (cast int64_t (($ (-> t rows) size)))))))
       (($ (-> t rows) push_back) r)
       ((-> t remap) (cast (void *) (-> t m)) p)))
 
@@ -9512,7 +9819,15 @@
           (record_put (-> b m) (cast (BaseTable *) (aof v)) (aof c))
           (set head ($ ($ v pointer) address))
           (if (and (== (-> r flying) 0) (== (-> r died) 0))
-              (set live (+ live 1)))))
+              ;; the versions of one row are one row
+              (let ((int again . 0))
+                (if (>= (-> r fork) 0)
+                    (for ((int64_t j . from)) (< j i) ((++ j))
+                      (let ((const TruncRow * o . #'(aof (nth (nth (nth j (-> b order)) (-> b names)) (-> b rows)))))
+                        (if (and (== (-> o fork) (-> r fork))
+                                 (and (== (-> o flying) 0) (== (-> o died) 0)))
+                            (set again 1)))))
+                (if (== again 0) (set live (+ live 1)))))))
       (if (and (!= (-> b unique) 0) (> live 1))
           (set (-> b twice) (+ (-> b twice) (- live 1))))
       (return head)))
@@ -9705,12 +10020,14 @@
             (key_spans_take m (-> idx dep_hash_key) (aof (-> x spans))))
         (set (-> x root) (bulk_level (aof b) 0 0 n))
         (set (-> t twice) (+ (-> t twice) ($ b twice)))
+        (set (-> x shared) ($ b twice))
         ;; its place in the moves' list, so that the move allocates nothing
         (index_swap_slot idx))))
 
   ;; the whole of it, for a TRUNCATE and for an index met for the first time
   (func trunc_run ((Truncation * t) (func indexes ((void * mm)) (out void))) (out void)
     (let ((Memory * m . #'(-> t m)))
+      (found_clear)
       (letin* ((scope (TruncScope t)))
         ;; the table's indexes name themselves BEFORE the guard is taken: a
         ;; compiled object attaches them at the first asking, under a lock of
@@ -9724,6 +10041,7 @@
           (set tl_truncating 1)
           (records_walk m (-> t key) (cast (void *) t) trunc_record)
           (set tl_truncating 0)
+          (forks_find t)
           (let ((size_t n . #'(($ (-> t idxs) size)))
                 (int trees . 0))
             (for ((size_t i . 0)) (< i n) ((++ i))
@@ -9765,6 +10083,7 @@
                   (set (-> m doomed_at) (cast int64_t (version_time)))))
             ;; the runs a log's new one replaced, as after a commit's sync
             (if (> n 0) (log_after_sync m)))
+          (forks_keep t)
           ;; NEIGHBOURS GO BACK AS ONE SPAN. Freed a row at a time, each
           ;; one is written into the free run beside it, which free_pointer
           ;; walks a chunk at a time to find: a page of dead rows cost the
@@ -9784,25 +10103,39 @@
                 (free_pointer m (aof span)))))
           (doomed_release m)
           (sync_done m)
+          ;; the truncate stands; what follows is this transaction's, as a
+          ;; DELETE after it would be, with nobody let in between
+          (forks_settle t)
+          (found_note t)
           (cast void 0))
         (cast void 0))))
 
   ;; TRUNCATE: the table under KEY rid of its settled dead rows, its
   ;; indexes -- what INDEXES names, each through trunc_index -- rebuilt over
   ;; the rest. REMAP reads the row at P and calls its map(): the first
-  ;; argument is M. Answers how many rows were freed.
-  (func truncate_table ((Memory * m) (const uint8_t * key)
+  ;; argument is M. REMOVE reads the row at P and deletes it, which settling a
+  ;; fork asks for; nil settles none. Answers how many rows were freed.
+  (func truncate_forks ((Memory * m) (const uint8_t * key)
                         (func indexes ((void * mm)) (out void))
-                        (func remap ((void * c) (Pointer * p)) (out void))) (out size_t)
+                        (func remap ((void * c) (Pointer * p)) (out void))
+                        (func remove ((void * c) (Pointer * p)) (out void))) (out size_t)
     (dba_watch0 m "Truncate")
     (let ((Truncation t))
       (set ($ t m) m)
       (set ($ t key) key)
       (set ($ t remap) remap)
+      (set ($ t remove) remove)
       (set ($ t reclaim) 1)
       (set ($ t twice) 0)
+      (set ($ t ended) 0)
       (trunc_run (aof t) indexes)
       (return (($ ($ t dead) size)))))
+
+  ;; the same, settling none: what an object compiled before 1.2.0 calls
+  (func truncate_table ((Memory * m) (const uint8_t * key)
+                        (func indexes ((void * mm)) (out void))
+                        (func remap ((void * c) (Pointer * p)) (out void))) (out size_t)
+    (return (truncate_forks m key indexes remap nil)))
 
   ;; the same for an index a store meets for the first time, over the rows
   ;; the table already holds: no row is freed. Answers how many live rows
@@ -9816,8 +10149,10 @@
       (set ($ t m) m)
       (set ($ t key) key)
       (set ($ t remap) remap)
+      (set ($ t remove) nil)
       (set ($ t reclaim) 0)
       (set ($ t twice) 0)
+      (set ($ t ended) 0)
       (trunc_run (aof t) indexes)
       (return ($ t twice))))
 
@@ -10316,6 +10651,7 @@
            (itrunc  (INTERN (CONCATENATE 'STRING sname "_truncate")))
            (imend   (INTERN (CONCATENATE 'STRING sname "_mend")))
            (iremap  (INTERN (CONCATENATE 'STRING sname "_remap")))
+           (iremove (INTERN (CONCATENATE 'STRING sname "_remove")))
            ;; a 20-byte digest of the table's SQL name, derived in Lisp.
            ;; DIVERGENCE: the real engine uses SHA-1; equality and
            ;; stability are all the engine ever asks of it.
@@ -10458,10 +10794,17 @@
             (read_row (cast (Memory *) mm) (cast (BaseTable *) (aof row)))
             (($ row map) mm)))
 
+        ;; the row at P deleted: a fork's older version (forks_settle)
+        (func ,iremove ((void * mm) (Pointer * p)) (out void)
+          (let ((,name row))
+            (set ($ row pointer) (cof p))
+            (read_row (cast (Memory *) mm) (cast (BaseTable *) (aof row)))
+            (online_delete (cast (Memory *) mm) (cast (BaseTable *) (aof row)))))
+
         ;; the dead rows freed and the indexes rebuilt, in one hold and
         ;; beside whoever else is at work: "TRUNCATE BESIDE OTHER SESSIONS"
         (func ,itrunc ((Memory * m)) (out size_t)
-          (return (truncate_table m (,kname) ($ ,hooksvar on_truncate) ,iremap)))
+          (return (truncate_forks m (,kname) ($ ,hooksvar on_truncate) ,iremap ,iremove)))
 
         ;; its indexes rebuilt where the open found a writer cut in it, once
         ;; each is attached: whether they were. memory_mended after the last

@@ -113,8 +113,9 @@ END
 **Through 1.0.8 the second write was made on the row as it had been.** The table
 then held two live rows where there was one, or the second write was dropped and
 nothing said, as the two levels fell: of 1 500 cases of two writers, 446 ended
-wrong. A store may still hold such twins; nothing splits a row now, and nothing
-joins the ones there are.
+wrong. Nothing splits a row now. A store may still hold such twins, and since 1.2.0
+its `TRUNCATE`s say how many and can make them one: [TRUNCATE](truncate.md), "Rows a
+release before 1.0.9 doubled".
 
 ### Two clients want one UNIQUE key
 

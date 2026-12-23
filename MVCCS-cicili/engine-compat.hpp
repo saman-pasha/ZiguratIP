@@ -37,9 +37,12 @@
 #include "engine.hpp"
 #include <string>
 #include <type_traits>
+#include <cstdlib>
 #include <cstring>   // strlen, for the const char* key64 overload
 #include <vector>
 #include <array>
+#include <cxxabi.h>
+#include <typeinfo>
 #include <pthread.h>
 #include "typeobject.hpp"
 #include "typebool.hpp"
@@ -371,6 +374,20 @@ template <typename T> void engine_remap_row (void* mm, Pointer* p) {
   ::read_row((Memory*)mm, &row);
   row.map(nullptr);
 }
+template <typename T> void engine_remove_row (void* mm, Pointer* p) {
+  T row;
+  row.pointer = *p;
+  ::read_row((Memory*)mm, &row);
+  ::online_delete((Memory*)mm, &row);
+}
+// a table's name as its statement spells it
+template <typename T> std::string engine_table_name () {
+  int bad = 0;
+  char* s = abi::__cxa_demangle(typeid(T).name(), nullptr, nullptr, &bad);
+  const std::string name = s == nullptr ? typeid(T).name() : s;
+  std::free(s);
+  return name;
+}
 
 // a compiled table says so to the engine for as long as its object is
 // loaded, and a server mends a store a killed writer left (tables_mend)
@@ -405,9 +422,14 @@ struct EngineMemoryHandle {
     T::attach_indexes(); ::online_delete(m, &o);
   }
   // T::truncate_indexes names the table's indexes to the engine, which
-  // rebuilds them in the hold it frees the dead rows in
+  // rebuilds them in the hold it frees the dead rows in; and what it found of rows
+  // an older release doubled is said on the server's own console (1.2.0)
   template <typename T> size_t truncate () {
-    return ::truncate_table(m, T::hash_key, &engine_name_indexes<T>, &engine_remap_row<T>);
+    const size_t freed = ::truncate_forks(m, T::hash_key, &engine_name_indexes<T>, &engine_remap_row<T>, &engine_remove_row<T>);
+    char found[600];
+    if (::engine_truncate_found(found, sizeof found) != 0)
+      std::cerr << "Warning: TRUNCATE " << engine_table_name<T>() << ": " << found << std::endl;
+    return freed;
   }
 
   void begin_transaction ()    { ::begin_transaction(m); }

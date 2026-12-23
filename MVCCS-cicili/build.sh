@@ -284,6 +284,15 @@ MVCCS_LOG_INDEX=0 MVCCS_DEFER_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/range_che
 LD_LIBRARY_PATH="$LIBDIR" "$HERE/kill_check"
 MVCCS_LOG_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/kill_check" delete mixed rollback page twice-delete
 
+# ROWS AN OLDER RELEASE DOUBLED, in a store 1.0.8 wrote (golden/README): counted
+# by every TRUNCATE, left as they are, and made one where a transaction asks for it
+# (mvccs-lib.cicili, "A ROW AN OLDER RELEASE DOUBLED").
+"$CXX" -O3 -std=c++17 -rdynamic "$HERE/fork-check.cpp" -o "$HERE/fork_check" \
+  -I"$HERE" -I"$INCDIR" \
+  -L"$LIBDIR" -lMVCCS -lCore -lStreamIO -lpthread -Wl,-rpath,"$LIBDIR"
+LD_LIBRARY_PATH="$LIBDIR" "$HERE/fork_check"
+MVCCS_LOG_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/fork_check"
+
 # THE STORE AS THE SERVER AND COCOLOG OPEN IT (1.1.0): mapped, with a journal
 # under it (../StreamIO/storejournal.hpp). Every check above once more over one,
 # STORE_MAP=2, and with a checkpoint every 256 KB, which then fall in the middle

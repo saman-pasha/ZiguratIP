@@ -2226,7 +2226,8 @@ circles; a queue. It went red with each of twenty-six rules taken out.
 `Test/run-update-e2e.sh` asks the same of a server. What it costs: nothing that could
 be told from noise, of inserts, lookups, scans, updates and deletes.
 
-What it does not do: join the twins an older release left in a store.
+What it does not do: join the twins an older release left in a store. That is 1.2.0's,
+below.
 
 ## A walk, and the split under it (1.0.11)
 
@@ -2406,6 +2407,41 @@ rule out turns it red (of a third of those stops):
 | the mark before the first group | 7 of 2 141 |
 | a refused group taken out | 279 of 422 of a refusing disk's |
 | the same where it cannot be cut off | 4 of 24 refusals |
+
+## Rows an older release doubled (1.2.0)
+
+Through 1.0.8 two sessions that updated one row at once could each make a new version of
+the one they had read, both live from then on; and two could insert one `UNIQUE` key.
+1.0.9 makes neither, and left those that there were. A `TRUNCATE` reads every record of
+its table, so it is the one to say so (`engine_truncate_found`), and, asked, to settle
+them (`engine_settle_forks`).
+
+* **A fork is sure where the old version still stands.** Every version names the one it
+  was made from. Live rows whose roads back meet at one superseded version are versions of
+  one row, whatever their columns say. The address alone proves nothing: a freed version's
+  place is given to the next row, and in a sound store hundreds of live rows name an
+  address that some stranger has now. But who names a version that was freed was born
+  before its place was given away, and so before the stranger (`fork_child`).
+* **The proof is kept.** The version where the roads meet is freed by no `TRUNCATE` while
+  two of its rows live, and each is made to name it directly, so that the versions between
+  can go -- but not where somebody may still read one of them.
+* **Nothing is ended but on a word**, said by the transaction for its own `TRUNCATE`s and
+  gone with it. Then the version committed last is kept, which is what the row would be had
+  the second session waited, and the others are deleted as that transaction's `DELETE`
+  would: a rollback brings them back, a standby is shipped them. A fork of which another
+  transaction has a version in hand is left for the next time.
+* **Rows that share a `UNIQUE` key are only counted**, and by which index. Most are two
+  rows and not one: both sessions meant theirs.
+
+`truncate_table` settles nothing, as before, for objects compiled earlier; `truncate_forks`
+is handed what deletes a row as well. `fork-check.cpp` works on copies of a store that
+1.0.8 wrote (`golden/README`): five rows in eleven versions, one more beside keys had
+twice, chains of updates, a truncate or many before the word, a rollback after it, a
+version in another session's hands, a snapshot that reads one of the versions between; and
+over sound tables, updated and truncated by four sessions, it finds none. On a server:
+eight clients of 1.0.8 that added 1 to six rows 320 times left 916 428 live versions of
+them, since an update of a doubled row doubles both. This server's `TRUNCATE` says so, and
+asked, leaves the six.
 
 ## Build and run
 

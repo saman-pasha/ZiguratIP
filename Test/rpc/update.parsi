@@ -170,6 +170,23 @@ BEGIN
     RETURN p_id;
 END
 
+-- the table truncated, and a row that an older release doubled made one, as
+-- doc/truncate.md writes it: nothing of a sound table changes
+PROCEDURE updatetest::settle()
+RETURNS Long
+REQUIRES updatetest::counters
+BEGIN CPP
+#include "typelong.hpp"
+#include "engine.hpp"
+static Zigurat::Long settle_forks(int on) { return Zigurat::Long((long)engine_settle_forks(on)); }
+END
+BEGIN
+    DECLARE was AS Long = `settle_forks(1);
+    TRUNCATE updatetest::counters;
+    TRANSACTION COMMIT;
+    RETURN was;
+END
+
 -- the level before the transaction's first row and after it, two digits
 PROCEDURE updatetest::level_of()
 RETURNS Long

@@ -1,0 +1,276 @@
+// ROWS AN OLDER RELEASE DOUBLED (mvccs-lib.cicili, the section of that name): a
+// row in two live versions, which two sessions that updated it at once left
+// through 1.0.8, and rows that share a UNIQUE key, which two that inserted it did.
+//
+// This engine makes neither, so the store is GOLDEN: 1.0.8 wrote it, by this file
+// compiled with -DFORK_SEED against that release (golden/README). Every check
+// works on a copy.
+//
+//   fork_check               every section
+//   fork_check NAME ...      those (SECTIONS, below)
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <set>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <unistd.h>
+#include <vector>
+#include "engine.hpp"
+#include "mapstream.hpp"
+#include "zexception.hpp"
+
+static const int64_t PAGE = 8192;
+static std::string HEX, DAT;
+static Memory* g_m;
+// one table with plain indexes alone, and one whose name is UNIQUE
+static uint8_t A_KEY[20] = { 12,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,41 }, B_KEY[20] = { 13,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,41 };
+static uint8_t KEYS[4][20] = { { 13,5,7 }, { 14,5,7 }, { 15,5,7 }, { 16,5,7 } };
+static BTreeIndex AI, AV, BI, BN;
+struct Row : public BaseTable {
+  int64_t id = 0, name = 0, val = 0;
+  int64_t pack_size () override { return 24; }
+  void pack (Zigurat::binarystream& io) override { io.write_std_long(id); io.write_std_long(name); io.write_std_long(val); }
+  void unpack (Zigurat::binarystream& io) override { io.read_std_long(id); io.read_std_long(name); io.read_std_long(val); }
+};
+struct A : public Row {
+  static const uint8_t* key () { return A_KEY; }
+  void map (void*) override { bt_map(&AI, id, pointer.address); bt_map(&AV, val, pointer.address); }
+  void unmap (void*) override { bt_unmap(&AI, id, pointer.address); bt_unmap(&AV, val, pointer.address); }
+};
+struct B : public Row {
+  static const uint8_t* key () { return B_KEY; }
+  void map (void*) override { bt_map(&BI, id, pointer.address); bt_map(&BN, name, pointer.address); }
+  void unmap (void*) override { bt_unmap(&BI, id, pointer.address); bt_unmap(&BN, name, pointer.address); }
+};
+static void attach (BTreeIndex* x, const char* n, const uint8_t* table, uint8_t* key, int64_t cat, int64_t uniq) {
+  x->m = g_m; x->name = n; x->hash_key = intern_key(key); x->table_key = table; x->catalogue_id = cat; x->is_unique = uniq; x->branching_factor = 9;
+  x->min_degree = 8; x->max_degree = 16; x->root_address = -1; x->record_pointer = pointer_null(); x->levels = 1; x->is_dependent = 0; x->dep_hash_key = nullptr; bt_select_record(x);
+}
+static void open_store (bool fresh) {
+  const std::ios_base::openmode mode = std::ios::in | std::ios::out | (fresh ? std::ios::trunc : (std::ios_base::openmode)0);
+  g_m = engine_memory_new(); memory_open(g_m, new Zigurat::mapstream(HEX, mode), new Zigurat::mapstream(DAT, mode), PAGE); memory_reader_paths(g_m, HEX.c_str(), DAT.c_str()); globals_set_memory(g_m);
+  begin_transaction(g_m); attach(&AI, "A_ID", A_KEY, KEYS[0], 640001, 0); attach(&AV, "A_VAL", A_KEY, KEYS[1], 640002, 0); attach(&BI, "B_ID", B_KEY, KEYS[2], 640003, 0); attach(&BN, "B_NAME", B_KEY, KEYS[3], 640004, 1); commit_transaction(g_m);
+}
+typedef std::tuple<int64_t, int64_t, int64_t> Key;
+typedef std::multiset<Key> Rows;
+template <typename T> struct Shim { std::function<bool (T&)> f; static bool call (void* u, Pointer* p) { T r; r.pointer = *p; read_row(g_m, &r); return ((Shim*)u)->f(r); } };
+template <typename T> static void scan (std::function<bool (T&)> f) { Shim<T> s{ f }; engine_cursor(g_m, T::key(), &s, &Shim<T>::call); }
+template <typename T> static void by (BTreeIndex* x, int64_t k, std::function<bool (T&)> f) { Shim<T> s{ f }; int64_t ks[1] = { k }; bt_cursor_equal_multi(x, ks, &s, &Shim<T>::call); }
+template <typename T> static Rows table () { Rows r; scan<T>([&] (T& t) { r.insert(Key(t.id, t.name, t.val)); return true; }); return r; }
+template <typename T> static void insert (int64_t id, int64_t name, int64_t val) { T r; r.id = id; r.name = name; r.val = val; online_insert(g_m, T::key(), &r); }
+template <typename T> static void set (BTreeIndex* x, int64_t id, int64_t name, int64_t val) { by<T>(x, id, [&] (T& r) { T n = r; n.pointer = pointer_null(); if (name) n.name = name; if (val) n.val = val; online_update(g_m, T::key(), &r, &n); return true; }); }
+
+#ifdef FORK_SEED
+// ---- what 1.0.8 is run for ------------------------------------------------------------
+static void begin () { begin_transaction(g_m); }
+static void commit () { commit_transaction(g_m); }
+// FIRST and SECOND at once: the second waits for the first, and writes on what it had read
+static void both (std::function<void ()> first, std::function<void ()> second) {
+  begin(); first(); std::thread t([&] { begin(); second(); commit(); }); usleep(60000); commit(); t.join();
+}
+template <typename T> static void idx (void*);
+template <> void idx<A> (void*) { trunc_index(&AI); trunc_index(&AV); }
+template <> void idx<B> (void*) { trunc_index(&BI); trunc_index(&BN); }
+template <typename T> static void remap (void* mm, Pointer* p) { T r; r.pointer = *p; read_row((Memory*)mm, &r); r.map(nullptr); }
+int main (int argc, char** argv) {
+  HEX = std::string(argv[1]) + "-hexmap.bin"; DAT = std::string(argv[1]) + "-data.bin"; open_store(true);
+  // rows that are what they should be, updated and vacuumed over and over, so that
+  // many of them name an address some other row has now
+  begin(); for (int i = 100; i < 400; i++) insert<A>(i, i, 1); commit(); srand(7);
+  for (int c = 0; c < 6; c++) { for (int k = 0; k < 15; k++) { begin(); for (int i = 0; i < 10; i++) set<A>(&AI, 100 + rand() % 300, 0, 2 + c * 100 + k); commit(); } if (c < 5) { begin(); truncate_table(g_m, A_KEY, &idx<A>, &remap<A>); commit(); } }
+  begin(); for (int i = 1; i <= 8; i++) insert<A>(i, i, 10); commit();
+  both([] { set<A>(&AI, 1, 0, 11); }, [] { set<A>(&AI, 1, 1001, 0); });                       // 1: twice
+  both([] { set<A>(&AI, 2, 0, 21); }, [] { set<A>(&AI, 2, 1002, 0); });                       // 2: and then the first of them again, alone
+  begin(); by<A>(&AV, 21, [] (A& r) { A n = r; n.pointer = pointer_null(); n.val = 22; online_update(g_m, A_KEY, &r, &n); return true; }); commit();
+  both([] { set<A>(&AI, 3, 0, 31); }, [] { set<A>(&AI, 3, 1003, 0); });                       // 3: and then both, by one UPDATE
+  begin(); set<A>(&AI, 3, 0, 33); commit();
+  both([] { set<A>(&AI, 4, 0, 41); by<A>(&AV, 41, [] (A& r) { A n = r; n.pointer = pointer_null(); n.val = 42; online_update(g_m, A_KEY, &r, &n); return true; }); }, [] { set<A>(&AI, 4, 1004, 0); });   // 4: one of them wrote it twice
+  begin(); set<A>(&AI, 5, 0, 51);                                                                 // 5: three sessions
+  { std::thread t([] { begin(); set<A>(&AI, 5, 1005, 0); commit(); }), u([] { usleep(20000); begin(); set<A>(&AI, 5, 2005, 0); commit(); }); usleep(90000); commit(); t.join(); u.join(); }
+  both([] { set<A>(&AI, 6, 0, 61); }, [] { set<A>(&AI, 6, 1006, 0); });                       // 6: and then one deleted
+  begin(); by<A>(&AV, 61, [] (A& r) { online_delete(g_m, &r); return true; }); commit();
+  begin(); set<A>(&AI, 7, 0, 71); commit(); begin(); set<A>(&AI, 7, 0, 72); commit();             // 7: one session, twice
+  // names: 1 changed by two sessions to two names; 2 and 3, 4 and 5 inserted under one at once
+  begin(); insert<B>(1, 1, 1); insert<B>(9, 9, 9); commit();
+  both([] { set<B>(&BI, 1, 201, 0); }, [] { set<B>(&BI, 1, 202, 0); });
+  both([] { insert<B>(2, 77, 1); }, [] { insert<B>(3, 77, 2); }); both([] { insert<B>(4, 78, 1); }, [] { insert<B>(5, 78, 2); });
+  begin(); for (auto& k : table<A>()) if (std::get<0>(k) < 100) printf("A id %ld name %ld val %ld\n", (long)std::get<0>(k), (long)std::get<1>(k), (long)std::get<2>(k)); for (auto& k : table<B>()) printf("B id %ld name %ld val %ld\n", (long)std::get<0>(k), (long)std::get<1>(k), (long)std::get<2>(k)); commit();
+  fflush(stdout); _exit(0);
+}
+#else
+
+static int failures = 0;
+static void check (const std::string& what, long got, long want) {
+  if (got == want) printf("ok   %-92s %ld\n", what.c_str(), got); else { printf("FAIL %-92s got %ld want %ld\n", what.c_str(), got, want); failures++; }
+}
+static void check (const std::string& what, const std::string& got, const std::string& want) { check(what + (got == want ? "" : "\n     said: " + got), got == want, 1); }
+static std::string here;
+static std::string contents (const std::string& path) { std::ifstream i(path, std::ios::binary); return std::string((std::istreambuf_iterator<char>(i)), std::istreambuf_iterator<char>()); }
+template <typename F> static void apart (F f) { std::exception_ptr threw; std::thread t([&] { try { f(); } catch (...) { threw = std::current_exception(); } }); t.join(); if (threw) std::rethrow_exception(threw); }
+
+static void idx_a (void*) { trunc_index(&AI); trunc_index(&AV); }
+static void idx_b (void*) { trunc_index(&BI); trunc_index(&BN); }
+template <typename T> static void remap (void* mm, Pointer* p) { T r; r.pointer = *p; read_row((Memory*)mm, &r); r.map(nullptr); }
+template <typename T> static void drop (void* mm, Pointer* p) { T r; r.pointer = *p; read_row((Memory*)mm, &r); online_delete((Memory*)mm, &r); }
+static std::string found () { char t[600]; engine_truncate_found(t, sizeof t); return t; }
+static size_t trunc_a () { return truncate_forks(g_m, A_KEY, idx_a, remap<A>, drop<A>); }
+static size_t trunc_b () { return truncate_forks(g_m, B_KEY, idx_b, remap<B>, drop<B>); }
+template <typename T> static Rows seen () { begin_transaction(g_m); Rows r = table<T>(); commit_transaction(g_m); return r; }
+// what the indexes hold beside what the table does
+template <typename T> static long astray (BTreeIndex* one, BTreeIndex* two, bool name) {
+  long bad = 0; begin_transaction(g_m); const Rows all = table<T>(); Rows a, b;
+  Shim<T> s{ [&] (T& t) { a.insert(Key(t.id, t.name, t.val)); return true; } }, u{ [&] (T& t) { b.insert(Key(t.id, t.name, t.val)); return true; } };
+  bt_cursor_rows_deep(one, &s, &Shim<T>::call); bt_cursor_rows_deep(two, &u, &Shim<T>::call); bad += a != all; bad += b != all;
+  std::map<int64_t, long> n, m; for (auto& k : all) { n[std::get<0>(k)]++; m[name ? std::get<1>(k) : std::get<2>(k)]++; }
+  for (auto& e : n) { long c = 0; by<T>(one, e.first, [&] (T&) { c++; return true; }); bad += c != e.second; }
+  for (auto& e : m) { long c = 0; by<T>(two, e.first, [&] (T&) { c++; return true; }); bad += c != e.second; }
+  commit_transaction(g_m); return bad;
+}
+static long astray () { return astray<A>(&AI, &AV, false) + astray<B>(&BI, &BN, true); }
+// when the version at P was committed, off the file itself: the sixth word of its control
+static int64_t birth (const Pointer& p) { int64_t t = 0; std::ifstream d(DAT, std::ios::binary); d.seekg(p.address + 40); d.read((char*)&t, 8); return t; }
+static Rows low (const Rows& r) { Rows l; for (auto& k : r) if (std::get<0>(k) < 100) l.insert(k); return l; }
+static Rows high (const Rows& r) { Rows l; for (auto& k : r) if (std::get<0>(k) >= 100) l.insert(k); return l; }
+static const Rows FORKED = { Key(1, 1, 11), Key(1, 1001, 10), Key(2, 2, 22), Key(2, 1002, 10), Key(3, 3, 33), Key(3, 1003, 33), Key(4, 4, 42), Key(4, 1004, 10),
+  Key(5, 5, 51), Key(5, 1005, 10), Key(5, 2005, 10), Key(6, 1006, 10), Key(7, 7, 72), Key(8, 8, 10) };
+// of each the one committed last; of the third's two, which one UPDATE had met both, the one whose road was the later
+static const Rows SETTLED = { Key(1, 1001, 10), Key(2, 2, 22), Key(3, 1003, 33), Key(4, 1004, 10), Key(5, 1005, 10), Key(6, 1006, 10), Key(7, 7, 72), Key(8, 8, 10) };
+static const Rows NAMES = { Key(1, 201, 1), Key(1, 202, 1), Key(2, 77, 1), Key(3, 77, 2), Key(4, 78, 1), Key(5, 78, 2), Key(9, 9, 9) };
+static const std::string A_SAYS = "5 row(s) stand in 11 versions, made by a release before 1.0.9 for two sessions that updated one row at once; 0 deleted. engine_settle_forks(1) before a TRUNCATE keeps of each the one committed last";
+static const std::string B_FORK = "1 row(s) stand in 2 versions, made by a release before 1.0.9 for two sessions that updated one row at once; 0 deleted. engine_settle_forks(1) before a TRUNCATE keeps of each the one committed last";
+static const std::string B_SHARE = "2 row(s) have a UNIQUE key another row has too (B_NAME): change or delete one of each";
+
+// a copy of the golden store, and F over it in a thread
+static void over (const std::string& tag, std::function<void ()> f) {
+  const std::string b = "/tmp/mvccs-fork-" + std::to_string(getpid()) + tag; HEX = b + "-hexmap.bin"; DAT = b + "-data.bin";
+  { std::ofstream h(HEX, std::ios::binary), d(DAT, std::ios::binary); h << contents(here + "/golden/forked-hexmap.bin"); d << contents(here + "/golden/forked-data.bin"); }
+  apart([&] { open_store(false); f(); });
+  unlink(HEX.c_str()); unlink(DAT.c_str());
+}
+
+static void told () {
+  over("-t", [] {
+    const Rows a = seen<A>(), b = seen<B>(); check("1. the store as 1.0.8 left it", low(a) == FORKED && b == NAMES && high(a).size() == 300, 1);
+    { std::map<int64_t, std::pair<int64_t, Rows>> last; begin_transaction(g_m); scan<A>([&] (A& x) { if (x.id > 99) return true; auto& e = last[x.id]; const int64_t b = birth(x.pointer); if (b > e.first) e = { b, {} }; if (b == e.first) e.second.insert(Key(x.id, x.name, x.val)); return true; }); commit_transaction(g_m);
+      long bad = 0; for (auto& k : SETTLED) { auto& e = last[std::get<0>(k)].second; bad += !e.count(k) || e.size() != (std::get<0>(k) == 3 ? 2 : 1); } check("1. (the versions this test takes for the last committed are, by their stamps)", bad, 0); }
+    for (int i = 1; i <= 3; i++) {
+      const std::string n = "1. TRUNCATE " + std::to_string(i);
+      begin_transaction(g_m); trunc_a(); check(n + " says the forks", found(), A_SAYS); trunc_b(); check(n + " says the fork and the shared names", found(), B_FORK + "; " + B_SHARE); commit_transaction(g_m);
+      check("     and touches no row", seen<A>() == a && seen<B>() == b, 1); check("     nor an index", astray(), 0);
+    }
+  });
+  // a rollback takes nothing of it back, since it has done nothing
+  over("-r", [] { const Rows a = seen<A>(); begin_transaction(g_m); trunc_a(); rollback_transaction(g_m); begin_transaction(g_m); trunc_a(); check("1. rolled back, and said again", found(), A_SAYS); commit_transaction(g_m); check("     the rows the same", seen<A>() == a, 1); });
+}
+
+static void lived_with () {
+  // what a store does with a fork nobody settles: its versions are updated, alone and
+  // together, the versions between are freed, and it is found after each
+  over("-l", [] {
+    size_t all = 0;
+    for (int i = 0; i < 12; i++) {
+      begin_transaction(g_m); by<A>(&AI, 1, [&] (A& r) { if (i % 3 == 2 || (std::get<1>(Key(r.id, r.name, r.val)) == 1) == (i % 3 == 0)) { A n = r; n.pointer = pointer_null(); n.val += 1000; online_update(g_m, A_KEY, &r, &n); } return true; }); commit_transaction(g_m);
+      begin_transaction(g_m); const size_t freed = trunc_a(); if (i > 0) all += freed;
+      if (found() != A_SAYS) { check("2. updated " + std::to_string(i + 1) + " times and found", found(), A_SAYS); commit_transaction(g_m); return; }
+      commit_transaction(g_m);
+    }
+    check("2. updated twelve times, one side, the other and both, found after each", failures, 0); check("     the versions between do not gather: freed", (long)all, 15); check("     each in its indexes", astray(), 0);
+  });
+  // the one committed last is kept, wherever it stands: the other side's was made later
+  // and lies in front of it, in the place of a version that was freed
+  for (int side : { 1, 1001 }) over("-w", [side] {
+    for (int name : { 1001 + 1 - side, side }) { begin_transaction(g_m); by<A>(&AI, 1, [&] (A& r) { if (r.name != name) return true; A n = r; n.pointer = pointer_null(); n.val = name + 5000; online_update(g_m, A_KEY, &r, &n); return true; }); commit_transaction(g_m); begin_transaction(g_m); trunc_a(); commit_transaction(g_m); }
+    begin_transaction(g_m); engine_settle_forks(1); trunc_a(); commit_transaction(g_m); Rows one; for (auto& k : seen<A>()) if (std::get<0>(k) == 1) one.insert(k);
+    check("2. updated, truncated, the other side updated: that one is kept", one == Rows{ Key(1, side, side + 5000) }, 1);
+  });
+}
+
+static void settled () {
+  over("-s", [] {
+    const Rows a = seen<A>(), b = seen<B>();
+    begin_transaction(g_m); check("3. the word is off until it is said", engine_settle_forks(1), 0); trunc_a(); const std::string said = found(); trunc_b(); const std::string saidb = found();
+    check("3. settled, and said so", said, "5 row(s) stood in 11 versions, made by a release before 1.0.9: the one committed last is kept, the 6 other(s) deleted");
+    check("     the shared names are nobody's to settle", saidb, "1 row(s) stood in 2 versions, made by a release before 1.0.9: the one committed last is kept, the 1 other(s) deleted; " + B_SHARE);
+    std::thread t([&] { check("     nobody else sees it before the commit", seen<A>() == a && seen<B>() == b, 1); }); t.join();
+    rollback_transaction(g_m); check("3. rolled back, every version is there again", seen<A>() == a && seen<B>() == b, 1); check("     and in its indexes", astray(), 0);
+    begin_transaction(g_m); trunc_a(); check("     the word went with the transaction", found(), A_SAYS); commit_transaction(g_m);
+    begin_transaction(g_m); engine_settle_forks(1); trunc_a(); trunc_b(); commit_transaction(g_m);
+    const Rows now = seen<A>(), nowb = seen<B>(); check("3. committed: of each row the version committed last", low(now) == SETTLED, 1); check("     every other row as it was", high(now) == high(a), 1);
+    Rows wantb = NAMES; wantb.erase(Key(1, 201, 1)); check("     the shared names both there", nowb == wantb, 1); check("     and each index with its table", astray(), 0);
+    begin_transaction(g_m); trunc_a(); const std::string after = found(); trunc_b(); check("3. the next TRUNCATE has nothing to say of the one", after, ""); check("     and the names to say of the other", found(), B_SHARE); commit_transaction(g_m);
+    begin_transaction(g_m); check("     nothing is kept that need not be", (long)trunc_a(), 0); by<B>(&BN, 77, [] (B& r) { if (r.id != 3) return true; online_delete(g_m, &r); return true; }); by<B>(&BN, 78, [] (B& r) { if (r.id != 5) return true; B n = r; n.pointer = pointer_null(); n.name = 79; online_update(g_m, B_KEY, &r, &n); return true; }); commit_transaction(g_m);
+    begin_transaction(g_m); trunc_b(); check("3. one name deleted, one changed: nothing to say", found(), ""); commit_transaction(g_m); check("     and each index with its table", astray(), 0);
+    // the settled row is one row to two sessions again
+    begin_transaction(g_m); set<A>(&AI, 1, 0, 500); std::thread u([] { begin_transaction(g_m); set<A>(&AI, 1, 500, 0); commit_transaction(g_m); }); usleep(40000); commit_transaction(g_m); u.join();
+    long n = 0; begin_transaction(g_m); by<A>(&AI, 1, [&] (A& r) { n += r.name == 500 && r.val == 500 ? 1 : 100; return true; }); commit_transaction(g_m); check("3. and two sessions that update it now make one version", n, 1);
+  });
+}
+
+static void in_hand () {
+  // a version another transaction has: that fork is for the next time, the others are not
+  over("-h", [] {
+    std::atomic<bool> has{ false }, go{ false };
+    std::thread t([&] { begin_transaction(g_m); by<A>(&AI, 1, [] (A& r) { if (r.name != 1) return true; A n = r; n.pointer = pointer_null(); n.val = 111; online_update(g_m, A_KEY, &r, &n); return true; }); has = true; while (!go) usleep(1000); commit_transaction(g_m); });
+    while (!has) usleep(1000);
+    begin_transaction(g_m); engine_settle_forks(1); trunc_a(); check("4. one fork in another session's hands", found(), "5 row(s) stand in 11 versions, made by a release before 1.0.9 for two sessions that updated one row at once; 5 deleted. engine_settle_forks(1) before a TRUNCATE keeps of each the one committed last"); commit_transaction(g_m);
+    go = true; t.join(); Rows want = SETTLED; want.erase(Key(1, 1001, 10)); want.insert(Key(1, 1001, 10)); want.insert(Key(1, 1, 111)); check("     is left, with what that session wrote", low(seen<A>()) == want, 1); check("     and each index with its table", astray(), 0);
+    begin_transaction(g_m); engine_settle_forks(1); trunc_a(); commit_transaction(g_m); want.erase(Key(1, 1001, 10)); check("     and settled the next time, that write the last", low(seen<A>()) == want, 1); check("     and each index with its table", astray(), 0);
+  });
+  // and one that somebody may still read
+  over("-o", [] {
+    std::atomic<bool> has{ false }, go{ false }; Rows then;
+    std::thread t([&] { begin_transaction(g_m); engine_set_isolation(SNAPSHOT); then = table<A>(); has = true; while (!go) usleep(1000); check("5. a SNAPSHOT from before still reads what it read", table<A>() == then, 1); commit_transaction(g_m); });
+    while (!has) usleep(1000);
+    begin_transaction(g_m); by<A>(&AI, 1, [] (A& r) { if (r.name != 1) return true; A n = r; n.pointer = pointer_null(); n.val = 111; online_update(g_m, A_KEY, &r, &n); return true; }); commit_transaction(g_m);
+    begin_transaction(g_m); trunc_a(); check("5. a version between that may be read stays, and the fork is found", found(), A_SAYS); commit_transaction(g_m); begin_transaction(g_m); trunc_a(); check("     twice", found(), A_SAYS); commit_transaction(g_m);
+    go = true; t.join(); begin_transaction(g_m); trunc_a(); check("     and once it may not", found(), A_SAYS); commit_transaction(g_m); check("     each index with its table", astray(), 0);
+  });
+  // and one a statement stands on: its UPDATE goes on to the row as it is
+  over("-c", [] {
+    std::atomic<bool> has{ false }, go{ false }; std::string said = "nothing"; int calls = 0;
+    std::thread t([&] {
+      begin_transaction(g_m);
+      try { by<A>(&AI, 1, [&] (A& r) { if (r.name != 1) return true; calls++; has = true; while (!go) usleep(1000); A n = r; n.pointer = pointer_null(); n.val += 100000; online_update(g_m, A_KEY, &r, &n); return true; }); commit_transaction(g_m); said = "done"; }
+      catch (const std::exception& e) { said = e.what(); rollback_transaction(g_m); }
+    });
+    while (!has) usleep(1000);
+    begin_transaction(g_m); by<A>(&AI, 1, [] (A& r) { if (r.name != 1) return true; A n = r; n.pointer = pointer_null(); n.val = 111; online_update(g_m, A_KEY, &r, &n); return true; }); commit_transaction(g_m);
+    begin_transaction(g_m); trunc_a(); check("5. under a statement that stands on a version since superseded", found(), A_SAYS); commit_transaction(g_m);
+    go = true; t.join(); long val = 0; for (auto& k : seen<A>()) if (std::get<0>(k) == 1 && std::get<1>(k) == 1) val = std::get<2>(k);
+    check("     its UPDATE goes on to the row as it is", said, "done"); check("     and writes on that", val, 100111);
+  });
+}
+
+static void healthy () {
+  // a table nobody forked, updated and truncated over and over: a freed version's place
+  // is another row's a moment later, and none is taken for a fork
+  const std::string b = "/tmp/mvccs-fork-" + std::to_string(getpid()) + "-g"; HEX = b + "-hexmap.bin"; DAT = b + "-data.bin";
+  apart([] {
+    open_store(true); srand(11); long said = 0, ended = 0; begin_transaction(g_m); for (int i = 0; i < 1000; i++) insert<A>(i, i, 0); commit_transaction(g_m);
+    for (int c = 0; c < 60; c++) {
+      std::thread t([&] { unsigned seed = c; for (int k = 0; k < 25; k++) { begin_transaction(g_m); for (int i = 0; i < 4; i++) set<A>(&AI, rand_r(&seed) % 500, 0, c + 1); if (rand_r(&seed) % 5) commit_transaction(g_m); else rollback_transaction(g_m); } });
+      for (int k = 0; k < 25; k++) { begin_transaction(g_m); for (int i = 0; i < 4; i++) set<A>(&AI, 500 + rand() % 500, 0, c + 1); if (k % 7 == 3) { set<A>(&AI, 500 + k, 0, 5); set<A>(&AI, 500 + k, 0, 6); } if (rand() % 5) commit_transaction(g_m); else rollback_transaction(g_m); if (k == 12) { begin_transaction(g_m); engine_settle_forks(1); trunc_a(); said += found() != ""; commit_transaction(g_m); } }
+      t.join(); begin_transaction(g_m); engine_settle_forks(1); trunc_a(); said += found() != ""; commit_transaction(g_m); ended += 1000 - (long)seen<A>().size();
+    }
+    check("6. 12 000 updates of 1 000 rows and 120 TRUNCATEs told to settle: forks said", said, 0); check("     rows ended", ended, 0); check("     each index with its table", astray(), 0);
+  });
+  unlink(HEX.c_str()); unlink(DAT.c_str());
+}
+
+static const struct { const char* name; void (*run) (); } SECTIONS[] = { { "told", told }, { "lived", lived_with }, { "settled", settled }, { "in-hand", in_hand }, { "healthy", healthy } };
+int main (int argc, char** argv) {
+  setvbuf(stdout, nullptr, _IOLBF, 0); here = argv[0]; here = here.find('/') == std::string::npos ? "." : here.substr(0, here.rfind('/')); if (const char* g = getenv("FORK_GOLDEN")) here = g;
+  if (contents(here + "/golden/forked-data.bin").empty()) { printf("forks: SKIP (no golden store in this checkout)\n"); return 0; }
+  int ran = 0;
+  for (const auto& s : SECTIONS) { bool mine = argc < 2; for (int i = 1; i < argc; i++) mine = mine || !strcmp(argv[i], s.name); if (!mine) continue; ran++; printf("-- %s\n", s.name); try { s.run(); } catch (const std::exception& e) { printf("FAIL %s threw: %s\n", s.name, e.what()); failures++; } }
+  if (!ran) { printf("no such section\n"); return 2; }
+  printf("%s: %d failure(s)\n", failures ? "rows an older release doubled: RED" : "rows an older release doubled: all green", failures);
+  return failures != 0;
+}
+#endif

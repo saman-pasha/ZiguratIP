@@ -126,6 +126,10 @@ static int work () {
     once("updatetest::put", 9003L, std::string("apart two"), 88L); check("     nor keeps its key", once("updatetest::by_name", std::string("apart two")), 1);
     std::string said = "nothing"; try { call(c, "updatetest::apart", 9004L, std::string("apart one"), 1L); } catch (const std::exception& e) { said = e.what(); }
     check("     one that throws throws here", said.find("duplicate") != std::string::npos || said.find("unique") != std::string::npos || said.find("Unique") != std::string::npos, 1); if (said == "nothing") std::cout << "     it said " << said << std::endl; }
+
+  // and a table that has been through all this has nothing an older release would have
+  // left in it: truncated by one who asks for that to be settled, it is what it was
+  { const long before = once("updatetest::total"); const long was = once("updatetest::settle"); check("a TRUNCATE that settles leaves a sound table as it is", once("updatetest::total"), before); check("     its word gone with its transaction", was * 10 + once("updatetest::settle"), 0); }
   return failures != 0;
 }
 

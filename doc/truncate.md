@@ -86,6 +86,48 @@ indexes is built again over the rows that are left: on fresh pages, whole,
 beside the index it replaces, which goes back to the allocator afterwards. Keys
 the table no longer holds go with it.
 
+## Rows a release before 1.0.9 doubled
+
+Through 1.0.8 two clients that updated one row at the same moment could leave it in the
+table twice, both versions live; and two that inserted one `UNIQUE` key could both have it.
+Neither happens now, and a store that has such rows keeps them: which is right is not in
+the store. Since 1.2.0 a `TRUNCATE` counts them, on the server's own console:
+
+```
+Warning: TRUNCATE DEMO::SALES: 2 row(s) stand in 4 versions, made by a release before 1.0.9
+for two sessions that updated one row at once; 0 deleted. ...
+```
+
+It is sure of what it says: the two versions name the one they were both made from, which
+no `TRUNCATE` takes away while two of them live. A store truncated by a release before this
+one may have lost that proof, and its twins are two rows like any others then.
+
+**To make them one**, the version committed last being kept -- what the row would be had the
+second client waited -- a transaction asks its `TRUNCATE`s for it:
+
+```parsi
+PROCEDURE demo::settle_sales()
+RETURNS Long
+REQUIRES demo::sales
+BEGIN CPP
+#include "typelong.hpp"
+#include "engine.hpp"
+static Zigurat::Long settle(int on) { return Zigurat::Long((long)engine_settle_forks(on)); }
+END
+BEGIN
+    DECLARE was AS Long = `settle(1);
+    TRUNCATE demo::sales;
+    TRANSACTION COMMIT;
+    RETURN was;
+END
+```
+
+What goes is deleted in that transaction, as a `DELETE` deletes it: a rollback brings it
+back, and the next `TRUNCATE` frees it. Look at the rows first; whatever the other client's
+update did to its version goes with it. A row that another transaction has in hand is left
+for the next time. Rows that share a `UNIQUE` key are only counted, `N row(s) have a UNIQUE
+key another row has too (SALES_NAME)`: change or delete one of each.
+
 ## Beside other sessions
 
 Since 1.0.5 a table can be truncated while other sessions read and write it.

@@ -1052,6 +1052,11 @@ suite passes. Some things are known to be incomplete:
   (`Indexes rebuilt: 2 table(s), whose writer was killed`). Through 1.0.5 one
   kill in sixty of a process that did nothing but write left an index off its
   table until a `TRUNCATE` (MVCCS-cicili/README.md, 1.0.6).
+- **Rows that a release before 1.0.9 doubled are found, and made one where you ask
+  (1.2.0).** A `TRUNCATE` says on the server's console how many rows of its table stand in
+  two versions, which two clients' updates of one moment left, and how many share a
+  `UNIQUE` key. A transaction that says `engine_settle_forks(1)` keeps of each the version
+  committed last ([doc/truncate.md](doc/truncate.md)).
 - **A machine that stops leaves the store as it was at its last commit (1.1.0).** A power
   cut, a kernel that dies: through 1.0.12 the kernel had written what pages of the store
   it liked, and an index could be left in pieces with nothing to say so. A commit is now
@@ -1104,8 +1109,7 @@ suite passes. Some things are known to be incomplete:
   old one, and the table held two live rows for one. Two of one `UNIQUE` key no
   longer both have it; a refused write leaves nothing behind; a level a procedure
   asks for outlasts its first row; an `UPDATE` of a whole table meets no row
-  twice; and two that wait for each other are told at once. Rows forked by an
-  older release stay as they are. `Test/run-update-e2e.sh`,
+  twice; and two that wait for each other are told at once. `Test/run-update-e2e.sh`,
   [doc/concurrency.md](doc/concurrency.md), MVCCS-cicili/README.md, 1.0.9.
 - **`LIBRARY/CACHE_MODE: NONE` works (1.0.8), and a new store may be met by many
   callers at once, in every mode.** Through 1.0.7 a server set to `NONE` closed an

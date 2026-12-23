@@ -1,0 +1,12 @@
+Stores that releases before this one wrote, which no release writes any more.
+Each check works on a copy.
+
+carryover-hexmap.bin, carryover-data.bin
+	the last store the C++ engine wrote (carryover-new.cpp).
+
+forked-hexmap.bin, forked-data.bin
+	a store of 1.0.8 in which sessions updated and inserted the same rows at
+	once, so that some of them stand in two versions and some share a UNIQUE
+	key (fork-check.cpp). Written by that file itself, compiled with
+	-DFORK_SEED against the headers and the libraries of 1.0.8 (9b5263c):
+	its sessions are led through the moments that doubled a row.

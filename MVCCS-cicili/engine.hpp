@@ -127,6 +127,19 @@ size_t truncate_key (Memory * m, const uint8_t * hash_key);
 size_t truncate_table (Memory * m, const uint8_t * table_key,
                        void (*indexes) (void *),
                        void (*remap) (void *, Pointer *));
+// the same, and REMOVE reads the row at P and deletes it (online_delete), which
+// engine_settle_forks asks for (1.2.0)
+size_t truncate_forks (Memory * m, const uint8_t * table_key,
+                       void (*indexes) (void *),
+                       void (*remap) (void *, Pointer *),
+                       void (*remove) (void *, Pointer *));
+// WHAT THIS THREAD'S LAST TRUNCATE FOUND of rows a release before 1.0.9 doubled
+// ("A ROW AN OLDER RELEASE DOUBLED"): in words into TEXT; 0, and TEXT empty, for
+// nothing. And 1: its TRUNCATEs delete all but the version committed last of a row
+// that stands in more than one, in this transaction, until it ends or 0 is said;
+// answers what it was
+int engine_truncate_found (char * text, size_t cap);
+int engine_settle_forks (int on);
 void trunc_index (BTreeIndex * idx);
 // the same with no row freed: indexes a store meets for the first time.
 // Answers how many live rows share a UNIQUE key with another.
