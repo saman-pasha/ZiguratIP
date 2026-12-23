@@ -9,6 +9,8 @@
 #include <atomic>
 #include <string>
 #include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/socket.h>
 
 using namespace Zigurat;
@@ -212,6 +214,52 @@ ZTEST(SocketIO, closed_peer_reports_eof)
   ZCHECK(b.eof());
 
   pair.fds[0] = pair.fds[1] = Socket::INVALID_SOCKET;
+}
+
+// A DESCRIPTOR'S NUMBER IS SOMEBODY ELSE'S ONCE IT IS CLOSED: the kernel hands
+// the lowest free one to the next that asks. Through 1.0.6 a stream closed by
+// hand kept its number, and its destructor asked the kernel whether that number
+// was open -- it was, another thread's connection by then -- and closed it: a
+// peer hung up on with nothing said.
+ZTEST(SocketIO, a_stream_closed_by_hand_closes_nobody_else)
+{
+  Pair pair;
+  if (!pair.ok) { ZCHECK(false); return; }
+  const Socket::handle_t number = pair.fds[0];
+  Pair other;
+  {
+    tcpstream a(number);
+    a.close();
+    pair.fds[0] = Socket::INVALID_SOCKET;
+    ZCHECK(!a.is_open());
+
+    // the number again, in another's hands
+    ZCHECK(other.ok && ::dup2(other.fds[0], number) == number);
+    ZCHECK(!a.is_open());
+    a.close();
+    ZCHECK(::fcntl(number, F_GETFD) != -1);
+  }
+  ZCHECK(::fcntl(number, F_GETFD) != -1);
+  ::close(number);
+}
+
+// And the destructor closed only a socket with no error on it, so one its peer
+// had reset was never closed: a descriptor lost for each.
+ZTEST(SocketIO, a_reset_connection_is_closed_as_well)
+{
+  Pair pair;
+  if (!pair.ok) { ZCHECK(false); return; }
+  const Socket::handle_t number = pair.fds[0];
+  {
+    tcpstream a(number);
+    a.write("unread", 6);
+    a.flush();
+    ::close(pair.fds[1]);        // gone with bytes it never read: a reset
+    pair.fds[1] = Socket::INVALID_SOCKET;
+    ZCHECK(::fcntl(number, F_GETFD) != -1);
+  }
+  ZCHECK(::fcntl(number, F_GETFD) == -1);
+  pair.fds[0] = Socket::INVALID_SOCKET;
 }
 
 ZTEST(SocketIO, tcpstream_move_transfers_the_connection)

@@ -1053,6 +1053,12 @@ suite passes. Some things are known to be incomplete:
   either, and seen on 1.0.4 too. `GLOBAL`, the default, and `LOCAL` keep their
   objects.
 
+- **A socket is closed once, and always (1.0.7).** A stream closed by hand kept
+  its descriptor's number, and its destructor closed that number again: by then,
+  in a program of several threads, somebody else's connection, whose peer was
+  hung up on with nothing said. The `Connector` of a threaded client did it, and
+  so did a TLS server. And a connection its peer had reset was never closed.
+
 ## Licence
 
 [GNU General Public License v3](LICENSE). You may use, study, share and modify

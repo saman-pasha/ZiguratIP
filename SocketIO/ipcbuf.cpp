@@ -27,7 +27,7 @@ namespace Zigurat
 
   ipcbuf* ipcbuf::open(Socket::handle_t handle, bool blocking_mode, int timeout)
   {
-    if (this->is_open()) this->close();
+    this->close();
 
     this->_handle = handle;
 
@@ -50,7 +50,7 @@ namespace Zigurat
   {
 #if defined(_WIN32) || defined(_WIN64)
 #else 
-   if (this->is_open()) this->close();
+    this->close();
 
     Socket::ipc_address_t server_address, client_address;
 
@@ -93,15 +93,19 @@ namespace Zigurat
     return Socket::is_open(this->_handle);
   }
 
+  // once, and always: see tcpbuf::close
   ipcbuf* ipcbuf::close()
   {
-    Socket::close(this->_handle);
+    if (this->_handle != Socket::INVALID_SOCKET) {
+      Socket::close(this->_handle);
+      this->_handle = Socket::INVALID_SOCKET;
+    }
     return this;
   }
 
   ipcbuf::~ipcbuf()
   {
-    if (this->is_open()) this->close();
+    this->close();
   }
 
 }

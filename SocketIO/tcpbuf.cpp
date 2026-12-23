@@ -27,7 +27,7 @@ namespace Zigurat
 
   tcpbuf* tcpbuf::open(Socket::handle_t handle, bool blocking_mode, int timeout)
   {
-    if (this->is_open()) this->close();
+    this->close();
 
     this->_handle = handle;
 
@@ -48,7 +48,7 @@ namespace Zigurat
 
   tcpbuf* tcpbuf::open(std::string node, std::string service, bool blocking_mode, int timeout)
   {
-    if (this->is_open()) this->close();
+    this->close();
 
     Socket::tcp_address_info_t hints, *res = nullptr;
 
@@ -101,15 +101,24 @@ namespace Zigurat
     return Socket::is_open(this->_handle);
   }
 
+  // CLOSED ONCE, AND ALWAYS (1.0.7). A descriptor's number goes to the next
+  // that asks the kernel for one, so a buffer that has closed its own forgets
+  // it. Through 1.0.6 it did not: its destructor asked whether the number was
+  // open, found it so -- another thread's connection by then -- and closed
+  // that, whose peer was hung up on with nothing said. And the question
+  // answered no of a socket its peer had reset, which was then never closed.
   tcpbuf* tcpbuf::close()
   {
-    Socket::close(this->_handle);
+    if (this->_handle != Socket::INVALID_SOCKET) {
+      Socket::close(this->_handle);
+      this->_handle = Socket::INVALID_SOCKET;
+    }
     return this;
   }
 
   tcpbuf::~tcpbuf()
   {
-    if (this->is_open()) this->close();
+    this->close();
   }
 
 }
