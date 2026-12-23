@@ -477,10 +477,11 @@ static void one_waits () {
 }
 
 // ---- 7. a writer asleep over an index entry ------------------------------------
-// At REPEATABLE READ a read waits for another transaction's lock, an index
-// entry's too, and a writer reads its indexes: here T2 has written its row
-// and sleeps over T1's entry -- in the unmap of the old version, or in the
-// look for a duplicate -- when the vacuum runs.
+// A writer that has written its row looks into every index: for its old
+// version's entry, among others that another transaction has in hand, and for
+// a duplicate, over which it sleeps when the vacuum runs. (Through 1.0.8 the
+// first look slept too, at REPEATABLE READ, over entries that were not its
+// row's; the cases are kept, and find it awake.)
 static void asleep () {
   for (int ends = 0; ends < 2; ends++) {
     fresh(); Baton b; long threw = 0;
@@ -575,23 +576,34 @@ static void asleep_twice () {
 // the look for a duplicate made again after a sleep: the key was taken a
 // second time meanwhile, ahead of where the look stood, and its holder is
 // still at work. Gone on with, the writer slept in the middle of its tree.
+// The one holder takes it twice, before the sleeper's next look; two could
+// not have it side by side (1.0.9). Where the sleeper was quicker, again.
 static void look_again () {
-  fresh(); Baton a, b; long threw = 0;
-  auto holder = [] (Baton* t, int64_t grp) { begin_transaction(g_m); insert(grp, 5555, 1); t->to(1); t->wait(2); rollback_transaction(g_m); };
-  std::thread one(holder, &a, 1); a.wait(1);
+ for (int tries = 0; tries < 20; tries++) {
+  fresh(); Baton a; long threw = 0, late = 0;
+  std::thread one([&] {
+      begin_transaction(g_m); insert(1, 5555, 1); a.to(1); a.wait(2); rollback_transaction(g_m);
+      begin_transaction(g_m);
+      try { insert(4, 5555, 1); } catch (const std::exception&) { late = 1; }
+      a.to(3); a.wait(4); rollback_transaction(g_m);
+    });
+  a.wait(1);
   std::thread w([&] {
       begin_transaction(g_m); engine_isolate(g_m, REPEATABLE_READ);
       try { insert(2, 5555, 2); commit_transaction(g_m); } catch (const std::exception& e) { printf("     threw: %s\n", e.what()); threw++; rollback_transaction(g_m); }
     });
   usleep(30000);                                       // asleep over the first
-  std::thread two(holder, &b, 4); b.wait(1);
-  a.to(2); one.join(); usleep(30000);                  // and now over the second
+  a.to(2); a.wait(3); usleep(30000);                   // and now over the second
   for (int i = 0; i < 40; i++) { begin_transaction(g_m); insert(3, i % 2 ? 5556 + i : 5554 - i, i); commit_transaction(g_m); }
-  b.to(2); two.join(); w.join();
-  check("7. a key two others held in turn, and gave up: threw", threw, 0);
+  a.to(4); one.join(); w.join();
+  if (late) continue;
+  check("7. a key another held twice, and gave up twice: threw", threw, 0);
   by_each("7. and every index holds the rows", 141);
   long near = other([] { long n = 0; for (int i = 0; i < 40; i++) n += equal(&U, i % 2 ? 5556 + i : 5554 - i) + equal(&W, i % 2 ? 5556 + i : 5554 - i); return n + equal(&U, 5555) + equal(&W, 5555); });
   check("7. each of them found", near, 82);
+  return;
+ }
+ check("7. a key held twice: the sleeper was never the slower", 1, 0);
 }
 
 // ---- 8. the trees a rebuild builds -------------------------------------------
@@ -791,10 +803,13 @@ static void refused_merge () {
 
 // ---- 10. two live rows under one UNIQUE key --------------------------------------
 static void twins () {
-  fresh(); Baton b;
-  // at READ COMMITTED neither transaction sees the other's row
-  std::thread t([&] { begin_transaction(g_m); insert(1, 5555, 1); b.to(1); b.wait(2); commit_transaction(g_m); });
-  b.wait(1); begin_transaction(g_m); insert(2, 5555, 2); commit_transaction(g_m); b.to(2); t.join();
+  // as an engine through 1.0.8 let two sessions leave them, and a store it
+  // wrote may hold them: here the second is put in with nobody asked
+  fresh();
+  begin_transaction(g_m); insert(1, 5555, 1); commit_transaction(g_m);
+  U.is_unique = W.is_unique = 0;
+  begin_transaction(g_m); insert(2, 5555, 2); commit_transaction(g_m);
+  U.is_unique = W.is_unique = 1;
   check("10. two rows under one unique key", other([] { return equal(&U, 5555); }), 2);
   begin_transaction(g_m);
   check("10. a rebuild says how many share one, an index each", (long)rebuild_indexes(g_m, ROW_KEY, name_indexes, remap), 2);

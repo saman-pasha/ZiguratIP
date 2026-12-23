@@ -66,9 +66,74 @@ more like it.
 |---|---|
 | `READ UNCOMMITTED` | takes rows as it finds them, staged or not |
 | `READ COMMITTED` | takes the version of every row that was current when the statement began, and waits for nobody |
-| `REPEATABLE READ` | marks the rows it reads, and restarts the query if one changed underneath |
+| `REPEATABLE READ` | takes the rows that were there when the statement began, each as it is now, and marks them: one another transaction is writing, or has marked, is waited for |
 | `SNAPSHOT` | takes the version of every row that was current when the transaction began, and waits for nobody |
-| `SERIALIZABLE` | one transaction at a time, server wide |
+| `SERIALIZABLE` | reads as `REPEATABLE READ` does, one transaction at a time, server wide |
+
+### Two clients write one row
+
+The second waits for the first. When the first has committed, there is a new row,
+and what the second does is its level's to say:
+
+| the second's level | what becomes of its `UPDATE` or `DELETE` |
+|---|---|
+| `READ UNCOMMITTED`, `READ COMMITTED` | done, on the new row: the `WHERE` is asked of it again and the `SET` worked out from it. If the row is gone, or the `WHERE` no longer holds of it, it is not written |
+| `REPEATABLE READ`, `SNAPSHOT`, `SERIALIZABLE` | refused: `row changed by another transaction: roll back and try again` |
+
+If the first rolls back instead, the second goes on with the row as it was. (At
+`READ UNCOMMITTED` a row somebody is deleting is gone already, whatever comes of
+it.) This is what PostgreSQL does. Two clients that each run `UPDATE
+counters SET n = n + 1 WHERE id == 1;` add two between them, with nothing asked
+of either.
+
+The three upper levels refuse because of what the transaction may have READ. It
+read `n`, worked something out, and is about to write the answer; if the row has
+changed since its first statement, the answer is about a row that is no more. At
+`READ COMMITTED` a transaction that works like that writes over the other's change
+-- say it in one `UPDATE`, or ask for a higher level.
+
+Whoever is refused rolls back and begins again, and a procedure can do that by
+itself. The refusal's code is 9391, which means that and nothing else:
+
+```parsi
+WHILE done == 0 BEGIN
+    TRY BEGIN
+        TRANSACTION ISOLATION LEVEL SNAPSHOT;
+        SELECT had = n FROM counters WHERE id == p_id;
+        UPDATE counters SET n = had + p_by WHERE id == p_id;
+        TRANSACTION COMMIT;
+        SET done = 1;
+    END CATCH ex AS Exception BEGIN
+        TRANSACTION ROLLBACK;
+        IF ex.code() <> 9391 BEGIN THROW ex; END
+    END
+END
+```
+
+**Through 1.0.8 the second write was made on the row as it had been.** The table
+then held two live rows where there was one, or the second write was dropped and
+nothing said, as the two levels fell: of 1 500 cases of two writers, 446 ended
+wrong. A store may still hold such twins; nothing splits a row now, and nothing
+joins the ones there are.
+
+### Two clients want one UNIQUE key
+
+The second waits here too, at every level: refused with `unique key` if the first
+commits, and let if it rolls back. Through 1.0.8 it asked as a reader does, which
+at `READ COMMITTED` and `SNAPSHOT` does not see a row that is not committed: both
+had the key.
+
+A write that is refused leaves nothing of itself. A procedure that catches
+`unique key` (code 1063) goes on with its transaction, and commits without that
+row; through 1.0.8 the row stayed.
+
+### Two that wait for each other
+
+One client has row 1 and wants row 2, the other has row 2 and wants row 1. The one
+whose wait would close the circle is refused at once, with the same code 9391:
+`two transactions wait for each other: roll back and try again`. The other goes on.
+A turn at `SERIALIZABLE` is no part of this: a circle through that ends by its
+timeout.
 
 ### READ COMMITTED does not wait, and that matters
 
@@ -88,8 +153,7 @@ was told, for the whole length of the rewrite, that it did not exist.
 
 `Memory::_read_committed` is the rule now, and it is short: your own staged work
 counts, anybody else's does not, and what is left is whatever was committed at
-this address. A writer still waits for a writer — that is `_check_lock`, and it
-still times out rather than wedging.
+this address. A writer still waits for a writer, and it still times out rather than wedging.
 
 ### A statement sees one version of the store
 
@@ -126,33 +190,86 @@ is how the index catalogue records a root address and how a B-tree key records
 its value chain. Reading that stamp as a death makes every index invisible, so a
 reopened store looks empty and quietly builds itself a fresh, blank one.
 
+### Claiming a job
+
 `SERIALIZABLE` is a semaphore of one and only against other `SERIALIZABLE`
 transactions — `READ COMMITTED` never waits for it. That makes it affordable
-over a short critical section and ruinous over a long one. The intended use is
-the read-then-write that a queue claim is:
+over a short critical section and ruinous over a long one.
+
+A queue's claim does not need it. The condition goes into the `UPDATE`, which asks
+it of the row as it is when its turn comes, and the claimer looks at whose the job
+is now:
 
 ```parsi
 PROCEDURE work::claim(p_name AS String, p_worker AS String)
-RETURNS String
+RETURNS Long
 REQUIRES work::jobs
 BEGIN
-    TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+    DECLARE idle AS String = 'idle';
+    DECLARE mine AS Long = 0;
+    UPDATE work::jobs SET status = p_worker WHERE name == p_name AND status == idle;
+    SELECT mine = mine + 1 FROM work::jobs WHERE name == p_name AND status == p_worker;
+    RETURN mine;
+END
+```
 
-    DECLARE found AS String = '';
-    SELECT found = name FROM work::jobs WHERE name == p_name AND status == 'idle';
-    IF found <> '' BEGIN
-        UPDATE work::jobs SET status = p_worker WHERE name == found;
+Of two clients arriving together one has the row. The other waits for it, finds
+`status` no longer `idle`, writes nothing, and is told 0. Nobody is refused and no
+two other jobs wait for each other.
+
+A `SELECT` first and an `UPDATE` of what it found is not a claim at `READ
+COMMITTED`, whatever the engine: both see `idle`, and both write. At
+`SERIALIZABLE` it is one again, a server wide. (Through 1.0.8 a level a procedure
+had asked for was lost with its first row, on every transaction of a connection
+but its first, so a claim written that way was not one.)
+
+**Several jobs, any of them.** A worker holds its job to the end of its transaction,
+and until then every other session reads the row as it was, `idle`; so each of them
+picks that one, and waits. What SQL calls `SKIP LOCKED` is the engine's
+`engine_skip_held`: said 1, the statements after it pass by the rows another
+transaction has in hand, until 0 is said or the transaction ends. Parsi has no word
+for it, so it is reached through a `BEGIN CPP` block:
+
+```parsi
+PROCEDURE work::next(p_worker AS String)
+RETURNS String
+REQUIRES work::jobs
+BEGIN CPP
+#include "typelong.hpp"
+#include "engine.hpp"
+static Zigurat::Long wrote() { return Zigurat::Long((long)engine_rows_written()); }
+static Zigurat::Long free_only(int on) { return Zigurat::Long((long)engine_skip_held(on)); }
+END
+BEGIN
+    DECLARE idle   AS String = 'idle';
+    DECLARE empty  AS String = '';
+    DECLARE found  AS String = '';
+    DECLARE before AS Long = 0;
+    DECLARE done   AS Long = 0;
+    DECLARE was    AS Long = `free_only(1);
+    WHILE done == 0 BEGIN
+        SET found = empty;
+        SELECT found = name FROM work::jobs WHERE status == idle;
+        IF found == empty BEGIN
+            SET done = 1;
+        END ELSE BEGIN
+            SET before = `wrote();
+            UPDATE work::jobs SET status = p_worker WHERE name == found AND status == idle;
+            DECLARE now AS Long = `wrote();
+            IF now > before BEGIN SET done = 1; END
+        END
     END
+    SET was = `free_only(0);
     RETURN found;
 END
 ```
 
-At `READ COMMITTED` two clients arriving together both see `idle`, both update,
-and both believe they own it. At `SERIALIZABLE` one of them waits. The rest of
-their work — reading the job, doing it, writing the result — stays at
-`READ COMMITTED` and runs at the same time as everyone else's.
+`engine_rows_written` counts what this thread has written, so the difference says
+whether the `UPDATE` had the row. A row taken between the look and the write is
+passed by too, and the loop looks again. `''` means that no job is free now, not that
+none is left: one in somebody's hands comes back if its holder rolls back.
 
-The level lasts for one transaction. Commit, and the connection is back at the
+A level lasts for one transaction. Commit, and the connection is back at the
 configured default.
 
 ## Waits are bounded, all of them
@@ -161,8 +278,9 @@ configured default.
 |---|---|---|
 | a row lock held by another transaction | `Memory::lock_wait_timeout_ms` (10s) | raises `lock wait timeout` |
 | a turn at `SERIALIZABLE` | the same | raises `serializable wait timeout` |
+| another's insert of a `UNIQUE` key | the same | raises `lock wait timeout` |
 
-Neither waits for ever, because both can be held by a client that has simply
+None waits for ever, because each can be held by a client that has simply
 stopped talking. A transaction that gives up rolls back and the caller may
 retry.
 

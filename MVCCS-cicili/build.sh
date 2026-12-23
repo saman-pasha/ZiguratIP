@@ -249,6 +249,18 @@ STORE_MAP=1 MVCCS_LOG_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/vacuum_check"
 LD_LIBRARY_PATH="$LIBDIR" "$HERE/vacuum_check"
 STORE_MAP=1 LD_LIBRARY_PATH="$LIBDIR" "$HERE/vacuum_check" kill
 
+# TWO SESSIONS AND ONE ROW, or one UNIQUE key (mvccs-lib.cicili, the section
+# of that name): what the second to write does once the first has ended, at
+# every pair of isolation levels and by every road to a row; and a write that
+# is refused, which leaves nothing. On the mapped store, with trees alone, and
+# on the file store with every entry mapped at once.
+"$CXX" -O3 -std=c++17 "$HERE/update-check.cpp" -o "$HERE/update_check" \
+  -I"$HERE" -I"$INCDIR" \
+  -L"$LIBDIR" -lMVCCS -lCore -lStreamIO -lpthread -Wl,-rpath,"$LIBDIR"
+STORE_MAP=1 LD_LIBRARY_PATH="$LIBDIR" "$HERE/update_check"
+STORE_MAP=1 MVCCS_LOG_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/update_check"
+MVCCS_LOG_INDEX=0 MVCCS_DEFER_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/update_check"
+
 # A WRITER KILLED AT EVERY WRITE IT MAKES, and what the next process finds
 # (mvccs-lib.cicili: dump_control, record_begin, "A WRITER CUT IN THE MIDDLE
 # OF A TREE"): the table as it was or as it is, every index holding its rows.

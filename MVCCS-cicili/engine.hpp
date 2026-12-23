@@ -107,6 +107,11 @@ void online_insert (Memory * m, const uint8_t * hash_key, BaseTable * obj);
 void online_update (Memory * m, const uint8_t * hash_key,
                     BaseTable * old_obj, BaseTable * new_obj);
 void online_delete (Memory * m, BaseTable * obj);
+// how many rows this thread has written so far; a caller takes the difference
+int64_t engine_rows_written ();
+// 1: this thread's statements pass by the rows another transaction has in hand,
+// until the transaction ends or 0 is said; answers what it was
+int engine_skip_held (int on);
 void read_row (Memory * m, BaseTable * obj);
 size_t truncate_key (Memory * m, const uint8_t * hash_key);
 

@@ -20,6 +20,12 @@ namespace Zigurat
     virtual const char* what() const noexcept;
     virtual int code() const noexcept;
     virtual const std::string message() const noexcept;
+
+    // The two as Parsi writes them, whose names are upper case by the time the
+    // compiler has them: what a CATCH asks of its exception (doc/try.md). Not
+    // virtual, so nothing compiled against this class is any different.
+    int CODE() const { return this->code(); }
+    std::string MESSAGE() const { return this->message(); }
   };
 
 }

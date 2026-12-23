@@ -963,7 +963,7 @@ Tests are `ZTEST(Suite, name)` blocks in `Test/test_*.cpp`, registered at load
 time, so a new file needs nothing but a line in `Test/Makefile`. `Test <filter>`
 runs one suite or one case; `Test --help` lists what is there.
 
-Four scripts do the things a unit test cannot see, because they need two
+Five scripts do the things a unit test cannot see, because they need two
 processes:
 
 | | |
@@ -972,8 +972,9 @@ processes:
 | `Test/run-permissions-e2e.sh` | certificates granting different things, over both protocols |
 | `Test/run-reload-e2e.sh` | a library replaced under a running server |
 | `Test/run-cache-e2e.sh` | the three cache modes answering alike, an object compiled again under a running server, a table's first callers all at once |
+| `Test/run-update-e2e.sh` | two clients that write one row, claim one job, want one `UNIQUE` key |
 
-The second and the third need `demo/build.sh` to have run. All four start their
+The second and the third need `demo/build.sh` to have run. All five start their
 own server and stop it again.
 
 ---
@@ -1052,6 +1053,19 @@ suite passes. Some things are known to be incomplete:
   table until a `TRUNCATE`. A machine that stops is another matter: a commit
   that returned is on the disk, but an index may be left in pieces with nothing
   to say so, and `TRUNCATE` puts it right (MVCCS-cicili/README.md, 1.0.6).
+- **Two clients may write one row (1.0.9).** The second waits for the first, and
+  then writes on the new row (`READ COMMITTED`) or is refused and may try again
+  (`REPEATABLE READ`, `SNAPSHOT`, `SERIALIZABLE`). Through 1.0.8 it wrote on the
+  old one, and the table held two live rows for one. Two of one `UNIQUE` key no
+  longer both have it; a refused write leaves nothing behind; a level a procedure
+  asks for outlasts its first row; an `UPDATE` of a whole table meets no row
+  twice; and two that wait for each other are told at once. Rows forked by an
+  older release stay as they are. `Test/run-update-e2e.sh`,
+  [doc/concurrency.md](doc/concurrency.md), MVCCS-cicili/README.md, 1.0.9.
+- **`auto_commit(true)` lasts for one call.** It is kept with the transaction, and
+  the commit it asks for begins another at the default: of three inserts after it,
+  one is in the table when the connection has gone. Say `commit` after each call, or
+  end the procedure with `TRANSACTION COMMIT;`.
 - **`LIBRARY/CACHE_MODE: NONE` works (1.0.8), and a new store may be met by many
   callers at once, in every mode.** Through 1.0.7 a server set to `NONE` closed an
   object as a call of it returned, with the transaction's index entries still

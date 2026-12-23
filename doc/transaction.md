@@ -54,7 +54,9 @@ the page runs and committed when it returns cleanly — so a page needs no
 no further. Commit or roll back, and the next transaction on that connection is
 back at `TRANSACTION/ISOLATION_LEVEL` from the configuration. A procedure that
 needs a stronger level therefore says so every time it runs, and cannot leave a
-connection stronger than the client asked for.
+connection stronger than the client asked for. Until the transaction ends it
+stands (1.0.9): before, it was gone after the first row, on every transaction of a
+connection but its first.
 
 That is worth stating because it was not true until recently: a connection kept
 whatever level a procedure had set until it hung up. With `SERIALIZABLE` the
@@ -65,8 +67,9 @@ consequence was not subtle — see below.
 `SERIALIZABLE` admits **one transaction at a time across the whole server**, and
 only against other `SERIALIZABLE` transactions: a `READ COMMITTED` transaction
 never waits for one. So it is affordable over a short critical section — the
-read-then-write of a queue claim, say — and ruinous over a long one, because
-everything else at that level queues behind it.
+read-then-write of several rows, say — and ruinous over a long one, because
+everything else at that level queues behind it. A queue's claim does not need it:
+[Concurrency](concurrency.md), "Claiming a job".
 
 A transaction waiting for its turn gives up after `lock_wait_timeout_ms` and
 raises `serializable wait timeout`, the same way a row lock does. A client that

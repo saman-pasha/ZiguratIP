@@ -1,0 +1,178 @@
+-- What two clients do to one row, for Test/run-update-e2e.sh: counters added to
+-- by every road there is to a row, at every level; jobs to be claimed once; a
+-- key two of them want.
+
+TABLE updatetest::counters
+BEGIN
+    COLUMN id   AS Long PRIMARY KEY;
+    COLUMN name AS String UNIQUE KEY NOT NULL;
+    COLUMN grp  AS Long INDEX KEY;
+    COLUMN n    AS Long;
+END
+
+TABLE updatetest::jobs
+BEGIN
+    COLUMN id     AS Long PRIMARY KEY;
+    COLUMN name   AS String UNIQUE KEY NOT NULL;
+    COLUMN status AS String INDEX KEY;
+END
+
+PROCEDURE updatetest::put(p_id AS Long, p_name AS String, p_grp AS Long)
+RETURNS Long
+REQUIRES updatetest::counters
+BEGIN
+    INSERT INTO updatetest::counters VALUES (p_id, p_name, p_grp, 0);
+    RETURN p_id;
+END
+
+-- p_road: 0 the primary key, 1 the unique name, 2 the group, 3 the whole table
+PROCEDURE updatetest::add(p_level AS Long, p_road AS Long, p_id AS Long, p_name AS String, p_by AS Long)
+RETURNS Long
+REQUIRES updatetest::counters
+BEGIN
+    IF p_level == 0 BEGIN TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; END
+    IF p_level == 2 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; END
+    IF p_level == 3 BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT; END
+    IF p_level == 4 BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE; END
+    DECLARE zero AS Long = 0;
+    IF p_road == 0 BEGIN UPDATE updatetest::counters SET n = n + p_by WHERE id == p_id; END
+    IF p_road == 1 BEGIN UPDATE updatetest::counters SET n = n + p_by WHERE name == p_name; END
+    IF p_road == 2 BEGIN UPDATE updatetest::counters SET n = n + p_by WHERE grp == p_id AND id == p_id; END
+    IF p_road == 3 BEGIN UPDATE updatetest::counters SET n = n + p_by WHERE n >= zero; END
+    RETURN p_id;
+END
+
+-- read, worked out, and written: again from the start for as long as somebody
+-- else was quicker. p_level 2, 3 or 4
+PROCEDURE updatetest::worked_out(p_level AS Long, p_id AS Long, p_by AS Long)
+RETURNS Long
+REQUIRES updatetest::counters
+BEGIN
+    DECLARE tries AS Long = 0;
+    DECLARE done AS Long = 0;
+    WHILE done == 0 BEGIN
+        SET tries = tries + 1;
+        TRY BEGIN
+            IF p_level == 2 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; END
+            IF p_level == 3 BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT; END
+            IF p_level == 4 BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE; END
+            DECLARE had AS Long = 0;
+            SELECT had = n FROM updatetest::counters WHERE id == p_id;
+            UPDATE updatetest::counters SET n = had + p_by WHERE id == p_id;
+            TRANSACTION COMMIT;
+            SET done = 1;
+        END CATCH ex AS Exception BEGIN
+            TRANSACTION ROLLBACK;
+            IF ex.code() <> 9391 BEGIN THROW ex; END
+        END
+    END
+    RETURN tries;
+END
+
+-- the rows, a million each, and what they add up to
+PROCEDURE updatetest::total()
+RETURNS Long
+REQUIRES updatetest::counters
+BEGIN
+    DECLARE rows AS Long = 0;
+    DECLARE sum AS Long = 0;
+    SELECT rows = rows + 1, sum = sum + n FROM updatetest::counters;
+    RETURN rows * 1000000 + sum;
+END
+
+PROCEDURE updatetest::by_name(p_name AS String)
+RETURNS Long
+REQUIRES updatetest::counters
+BEGIN
+    DECLARE rows AS Long = 0;
+    SELECT rows = rows + 1 FROM updatetest::counters WHERE name == p_name;
+    RETURN rows;
+END
+
+-- 1 the row is in, 0 its name was taken: and then nothing of it is
+PROCEDURE updatetest::take_name(p_id AS Long, p_name AS String)
+RETURNS Long
+REQUIRES updatetest::counters
+BEGIN
+    DECLARE got AS Long = 1;
+    TRY BEGIN
+        INSERT INTO updatetest::counters VALUES (p_id, p_name, 77, 0);
+    END CATCH ex AS Exception BEGIN
+        IF ex.code() <> 1063 BEGIN THROW ex; END
+        SET got = 0;
+    END
+    RETURN got;
+END
+
+PROCEDURE updatetest::job(p_id AS Long, p_name AS String)
+RETURNS Long
+REQUIRES updatetest::jobs
+BEGIN
+    DECLARE idle AS String = 'idle';
+    INSERT INTO updatetest::jobs VALUES (p_id, p_name, idle);
+    RETURN p_id;
+END
+
+-- a claim, as doc/concurrency.md writes it: 1 for the one who has the job now
+PROCEDURE updatetest::claim(p_name AS String, p_worker AS String)
+RETURNS Long
+REQUIRES updatetest::jobs
+BEGIN
+    DECLARE idle AS String = 'idle';
+    DECLARE mine AS Long = 0;
+    UPDATE updatetest::jobs SET status = p_worker WHERE name == p_name AND status == idle;
+    SELECT mine = mine + 1 FROM updatetest::jobs WHERE name == p_name AND status == p_worker;
+    RETURN mine;
+END
+
+-- some job that is nobody's, as doc/concurrency.md writes it: its name, or ''
+PROCEDURE updatetest::next_job(p_worker AS String)
+RETURNS String
+REQUIRES updatetest::jobs
+BEGIN CPP
+#include "typelong.hpp"
+#include "engine.hpp"
+static Zigurat::Long wrote() { return Zigurat::Long((long)engine_rows_written()); }
+static Zigurat::Long free_only(int on) { return Zigurat::Long((long)engine_skip_held(on)); }
+END
+BEGIN
+    DECLARE idle   AS String = 'idle';
+    DECLARE empty  AS String = '';
+    DECLARE found  AS String = '';
+    DECLARE before AS Long = 0;
+    DECLARE done   AS Long = 0;
+    DECLARE was    AS Long = `free_only(1);
+    WHILE done == 0 BEGIN
+        SET found = empty;
+        SELECT found = name FROM updatetest::jobs WHERE status == idle;
+        IF found == empty BEGIN
+            SET done = 1;
+        END ELSE BEGIN
+            SET before = `wrote();
+            UPDATE updatetest::jobs SET status = p_worker WHERE name == found AND status == idle;
+            DECLARE now AS Long = `wrote();
+            IF now > before BEGIN SET done = 1; END
+        END
+    END
+    SET was = `free_only(0);
+    RETURN found;
+END
+
+-- the level before the transaction's first row and after it, two digits
+PROCEDURE updatetest::level_of()
+RETURNS Long
+REQUIRES updatetest::counters
+BEGIN CPP
+#include "typelong.hpp"
+#include "engine.hpp"
+#include "engine-compat.hpp"
+static Zigurat::Long updatetest_level() { return Zigurat::Long((long)engine_isolation()); }
+END
+BEGIN
+    TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+    DECLARE before AS Long = `updatetest_level();
+    DECLARE zero AS Long = 0;
+    UPDATE updatetest::counters SET n = n + zero WHERE id == zero;
+    DECLARE after AS Long = `updatetest_level();
+    RETURN before * 10 + after;
+END

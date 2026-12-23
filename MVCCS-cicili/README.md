@@ -1953,7 +1953,7 @@ grows with the table: 400 000 rows, half of them dead, take 1.6 s.
 `vacuum-check.cpp` holds it, 135 checks on each of three stores (mapped, file,
 every index a tree) and a hundred kills. Twenty-three of its rules were taken
 out one at a time, and the test goes red without twenty-one of them. The other
-two are kept on other grounds. The guard goes back only to sleep (`check_lock`) because
+two are kept on other grounds. The guard goes back only to sleep (`lock_settled` now) because
 four writers' updates cost 26 % more when it does not; an unmap's remembered
 place is asked whether its index moved (`tl_unmap_marks`) by reasoning alone,
 the coincidence that would show it being the allocator's to make.
@@ -1967,7 +1967,7 @@ Fixed, each with a section of `vacuum-check.cpp`:
   Every walk of the page took that for a control block and swallowed the next
   record: the next row put there was in no scan (10 rounds of 10), and the next
   `TRUNCATE`, whose rebuild is such a walk, took it out of every index. A writer
-  now has the row before it makes anything for it (`row_taken`), and a walk
+  now has the row before it makes anything for it (`row_take` now), and a walk
   steps over a chunk that begins no record, so a store such an update damaged
   reads whole again.
 * **A scan at `SNAPSHOT`** went back from a row's newest version along
@@ -1978,8 +1978,9 @@ Fixed, each with a section of `vacuum-check.cpp`:
 * **At `REPEATABLE READ` and `SERIALIZABLE` a read takes locks**, and the look
   for a duplicate `UNIQUE` key reads. It slept over somebody else's lock from
   inside the tree's descent, and then wrote the node it had in hand over what
-  others had made of it. The look is made first, from the root, until it is made
-  without a sleep (`bt_map_wanted`).
+  others had made of it. The look was made first, from the root, until it was made
+  without a sleep; since 1.0.9 it begins again at the root after one, at every
+  level (`bt_unique_map`).
 * **A log index refused memory.** A run whose head was on the disk and which
   there was no memory to list was kept by the next open beside whatever had
   replaced it, and answered rows by keys they never had. A merge refused in the
@@ -1989,15 +1990,10 @@ Fixed, each with a section of `vacuum-check.cpp`:
   small runs in an order that made every free search a long list: 1 054 us a row
   at 8 000 rows, 107 now.
 
-Not fixed, and none of them needs a `TRUNCATE`:
+Two sessions that update one row forked it, which was here: 1.0.9, below.
 
-* **Two sessions that update one row at the same time fork it**, at every level
-  below `SERIALIZABLE`. The second waits for the first and then stages its new
-  version over the version the first superseded, so both new versions are live:
-  two threads, 50 updates each of one row, ended with 16 live versions of it (on
-  1.0.4 the count ran away). A table with a `UNIQUE` index refuses the second
-  with `unique key` instead. What the second should do -- be refused, do
-  nothing, or be made again over the new version -- is a decision, not a repair.
+Not fixed, and it needs no `TRUNCATE`:
+
 * **A range read through a tree index beside a writer that splits the node it
   stands in** ends early: `doc/concurrency.md`, "What is still true and worth
   knowing".
@@ -2172,6 +2168,70 @@ faults of a table's FIRST use showed that `GLOBAL` has once in a server's life:
 
 `Test/run-cache-e2e.sh` asks the same work of a server in each mode, the crowd of
 first callers included, and compiles a procedure again beneath it.
+
+## Two sessions and one row (1.0.9)
+
+The second to write a row waits for the first. Through 1.0.8 the wait ended with
+the version it had begun with, whose time was over by then (`check_lock` said only
+that nobody had it), and the second new version was made from that one: two live
+versions of one row, for every reader from then on. Or, as the two levels fell, the
+second write was dropped and nothing said.
+
+**A row has one live version, and a version is made from that one alone.** That is
+`row_take`, and the rest follows:
+
+* **At `READ UNCOMMITTED` and `READ COMMITTED` the write is made again on the newest
+  version.** `row_take` throws `RowMoved`, before anything is staged; the cursor
+  that handed the row out (`cursor_call`) hands out the newest and calls again. An
+  `UPDATE` compiles to such a callback, and it asks its whole `WHERE` of what it is
+  handed, so nothing in the compiler had to change. A caller who writes outside a
+  callback gets the exception.
+* **At the other three it is refused** (`RowChanged`, code 9391), and so is a write
+  to a version another's update made since the transaction's first statement
+  (`first_time`), or its snapshot.
+* **The road to the newest version is the successor's stamp**, which a row updated
+  twice in one transaction did not have (`stamp_successor`).
+* **An entry is unmapped whether the statement sees it or not.** The newest
+  version's are younger than the statement; missed, they stayed alive over a dead
+  row, for a `UNIQUE` key to be refused by (`bt_unmap_vcb`).
+* **The two levels that lock take the ROW, when it is handed out** (`row_current`).
+  They used to stamp what the walk stood on while it judged it: the index's entry
+  and not the row, or a version that was over by the time the wait was. A row
+  changed underneath made the walk begin again, its callback called a second time
+  with every row before it.
+* **Whether a `UNIQUE` key is taken is asked of the store as it stands**, at every
+  level, and another's insert is waited for (`KeyBusy`, `bt_unique_map`).
+* **A write that throws leaves nothing** (`WriteScope`): the row was staged before
+  its indexes could refuse it, and stayed.
+* **Two that wait for each other**: the one that closes the circle is told
+  (`transaction_waits`). With a key waited for at every level the circles were
+  there to be met.
+* **A queue passes by what is taken** (`engine_skip_held`, SQL's `SKIP LOCKED`): said
+  1, this thread's statements see no row another transaction has a write staged on,
+  until 0 or the transaction's end. Asked of the row's own control, in the one place
+  all three walks hand a row out (`cursor_hand`). A worker that waited for the first
+  idle job, which every other worker was waiting for too, made a queue of eight
+  workers the queue of one. doc/concurrency.md has the claim.
+
+Two faults beside it, both from one place. A connection's transactions begin with
+the first row a statement stages, and that beginning was a `begin`, which sets the
+thread's transaction back to the defaults -- in the middle of the statement. **The
+level a procedure had asked for was gone** after its first row, so a claim at
+`SERIALIZABLE` was made at `READ COMMITTED`. And **the statement lost the mark it
+knows its own rows by**: an `UPDATE` of a whole table met its new versions and
+updated them again. `n = n + 1` over two rows came to 13 088, and the statement
+after it never ended. A stage opens the transaction and changes nothing else now
+(`stage_needs_transaction`).
+
+`update-check.cpp` holds it: 1 500 cases of two writers -- every pair of levels, an
+update, a delete and a move against an update and a delete, by a scan and four kinds
+of index, committed and rolled back -- of which 1.0.8 had 446 wrong; what was read
+and written later; chains; counters under a crowd and a vacuum; twin keys; refusals;
+circles; a queue. It went red with each of twenty-six rules taken out.
+`Test/run-update-e2e.sh` asks the same of a server. What it costs: nothing that could
+be told from noise, of inserts, lookups, scans, updates and deletes.
+
+What it does not do: join the twins an older release left in a store.
 
 ## Build and run
 
