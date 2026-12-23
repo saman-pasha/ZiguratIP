@@ -81,5 +81,11 @@ A transaction waiting for its turn gives up after `lock_wait_timeout_ms` and
 raises `serializable wait timeout`, the same way a row lock does. A client that
 takes the level and then goes quiet delays others for that long and no longer.
 
+The turn is a transaction's, from its first statement or first row to its commit or
+rollback, or from where it asks for the level. A client that has committed, or has
+connected and said nothing yet, has none. Through 1.0.10 it did where `SERIALIZABLE` is
+the configured level: the commit gave the turn back and took it again for whatever came
+next, so one client that stayed connected kept every other one out.
+
 See also: [Connector](connector.md), [Configuration](configuration.md),
 [Concurrency](concurrency.md)

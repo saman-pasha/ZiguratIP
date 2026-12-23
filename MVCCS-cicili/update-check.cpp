@@ -633,8 +633,45 @@ static void queue () {
   check("11. and every index holds what a scan does", index, 0);
 }
 
+// ---- 12. a turn, where every transaction's level is SERIALIZABLE ----------------------
+// nobody asks for the level, so a transaction's first statement or first row
+// takes the turn; and nobody has it who is in no transaction (1.0.11)
+static void turns () {
+  fresh(); long index = 0; globals_set_default_isolation_level(SERIALIZABLE); engine_set_lock_wait_ms(700);
+  Baton t; std::atomic<long> threw(0), early(0);
+  auto one = [&] (int64_t uid, bool look) { begin_transaction(g_m); if (attempt([&] { if (look) { Stmt s; s.uid = 1; s.add = 1; run(s, BY_U); } else insert(uid, uid, 7, 0); })) { threw++; rollback_transaction(g_m); } else commit_transaction(g_m); };
+  begin_transaction(g_m); insert(1, 1, 7, 0); commit_transaction(g_m);
+  begin_transaction(g_m); rollback_transaction(g_m);
+  // this thread is between two transactions; and one that begins and does nothing
+  std::thread idle([&] { begin_transaction(g_m); t.to(1); t.wait(2); rollback_transaction(g_m); }); t.wait(1);
+  std::thread([&] { one(2, false); }).join(); std::thread([&] { one(0, true); }).join(); t.to(2); idle.join();
+  check("12. a turn is not kept by who has committed, nor by who has done nothing", threw, 0);
+  // two rows of one transaction, another's first row between them: it waits
+  // without the store in its hands, or the first could not go on
+  for (int look = 0; look < 2; look++) {
+    Baton b; std::atomic<bool> through(false);
+    std::thread first([&] { begin_transaction(g_m); if (attempt([&] { insert(10 + 10 * look, 10 + 10 * look, 7, 0); b.to(1); usleep(200000); if (through) early++; insert(11 + 10 * look, 11 + 10 * look, 7, 0); })) threw++; commit_transaction(g_m); });
+    b.wait(1); std::thread second([&] { one(12 + 10 * look, look != 0); through = true; }); second.join(); first.join();
+  }
+  check("12. one waits for the other's end, by a row and by a statement", early, 0); check("12. and nobody is refused", threw, 0);
+  // a statement that waited reads what was committed meanwhile; a write
+  // outside any statement waits as they do
+  { Baton b; long met = 0; Row old;
+    std::thread first([&] { begin_transaction(g_m); old = insert(30, 30, 7, 0); b.to(1); usleep(200000); insert(31, 30 + 1, 7, 0); commit_transaction(g_m); b.to(2); });
+    b.wait(1); std::thread second([&] { begin_transaction(g_m); if (attempt([&] { Stmt s; s.tag = 7; s.read = true; run(s, SCAN); for (int64_t u : s.seen) met += u == 30 || u == 31; })) threw++; commit_transaction(g_m); }); second.join(); first.join();
+    check("12. a statement that waited reads the two rows made meanwhile", met, 2);
+    Baton d; std::thread third([&] { begin_transaction(g_m); insert(32, 32, 7, 0); d.to(1); usleep(200000); insert(33, 33, 7, 0); commit_transaction(g_m); });
+    d.wait(1); std::thread fourth([&] { begin_transaction(g_m); if (attempt([&] { Row n = old; n.pointer = pointer_null(); n.val = 9; online_update(g_m, ROW_KEY, &old, &n); })) threw++; commit_transaction(g_m); }); fourth.join(); third.join();
+    check("12. a write outside a statement waits, and neither is refused", threw, 0); }
+  std::vector<std::thread> ts; for (int w = 0; w < 6; w++) ts.emplace_back([&, w] { for (int i = 0; i < 20; i++) one(100 + 20 * w + i, i % 2); }); for (auto& x : ts) x.join();
+  check("12. six at once, twenty times each: none refused", threw, 0);
+  globals_set_default_isolation_level(READ_COMMITTED); long rows = 0, counted = 0;
+  std::thread([&] { for (auto& r : table(&index)) { rows++; if (r.first == 1) counted += r.second.val; } }).join();
+  check("12. the rows are there", rows + index, 2 + 5 + 4 + 60); check("12. the counter was missed by none", counted, 1 + 1 + 60);
+}
+
 struct Section { const char* name; void (*run) (); };
-static const Section SECTIONS[] = { { "pairs", pairs }, { "lost", lost }, { "chains", chains }, { "counters", counters }, { "twins", twins }, { "refused", refused }, { "begun-inside", begun_inside }, { "readers", readers }, { "outside", outside }, { "circles", circles }, { "queue", queue } };
+static const Section SECTIONS[] = { { "pairs", pairs }, { "lost", lost }, { "chains", chains }, { "counters", counters }, { "twins", twins }, { "refused", refused }, { "begun-inside", begun_inside }, { "readers", readers }, { "outside", outside }, { "circles", circles }, { "queue", queue }, { "turns", turns } };
 static const size_t N = sizeof SECTIONS / sizeof *SECTIONS;
 
 int main (int argc, char** argv) {

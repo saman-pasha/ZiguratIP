@@ -390,15 +390,11 @@ should be fixed before anything else in this file is touched.
   transaction.** Two scans in one transaction can see different states of the
   store, which is what the level means; a transaction that needs one view
   throughout is asking for `SNAPSHOT` or `REPEATABLE READ`.
-* **A range read through an index can end early beside a writer.** A cursor over
-  a tree gives the store back around each row's callback. If another session's
-  insert splits the very node it stands in while it is out, its walk ends where
-  the node was cut and says nothing: 64 rows of 100 in the case that showed it.
-  It is the range cursors alone (`<`, `<=`, `>`, `>=`, `!=`, and a walk of the
-  whole index) on an index kept as a tree — a `UNIQUE` or a composite one, or
-  any under `MVCCS_LOG_INDEX=0`. An equality, a scan of the table and a range
-  over any other index are not touched by it, and no `TRUNCATE` is needed for it.
-  Not fixed.
+* **A statement is not shown the rows it inserts itself**, at any level (1.0.11),
+  so an `INSERT` in the list of a `SELECT` over the same table ends. A `SELECT` inside
+  that one belongs to the same statement and is not shown them either; the
+  statement after it is. At `READ UNCOMMITTED` a loop that commits as it goes does
+  meet what it has committed.
 * **`_offline_update` is outside MVCC.** It rewrites a row in place rather than
   writing a new version, so a reader holding an older statement sees the new
   bytes. It is for metadata that is true the moment it is written — an index's

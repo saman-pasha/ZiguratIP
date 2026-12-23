@@ -1992,14 +1992,9 @@ Fixed, each with a section of `vacuum-check.cpp`:
 
 Two sessions that update one row forked it, which was here: 1.0.9, below.
 
-Not fixed, and it needs no `TRUNCATE`:
-
-* **A range read through a tree index beside a writer that splits the node it
-  stands in** ends early: `doc/concurrency.md`, "What is still true and worth
-  knowing".
-
-What a kill in the middle of a write leaves was here too, and is mended since:
-below.
+A range read through a tree beside a writer that splits the node it stands in was
+listed here as not fixed, and so was what a kill in the middle of a write leaves.
+Both are since: 1.0.11 and 1.0.6, below.
 
 ## A writer killed in the middle of a write (1.0.6)
 
@@ -2232,6 +2227,72 @@ circles; a queue. It went red with each of twenty-six rules taken out.
 be told from noise, of inserts, lookups, scans, updates and deletes.
 
 What it does not do: join the twins an older release left in a store.
+
+## A walk, and the split under it (1.0.11)
+
+A cursor gives the store back around each row's callback, or its writer could never
+write. In that moment a node of the tree may split, by another session or by the
+callback itself. A split keeps every key and links it anew: the upper half goes to a
+node of its own. A walk that stood in the lower half then found nothing to its right,
+took the node for finished and went on above it, past the whole upper half. Nothing
+was refused and nothing said. It needed no second session: of
+`UPDATE t SET id = id + 1000 WHERE id >= 200`, over 41 rows, 34 were written, at every
+isolation level.
+
+It was the range cursors (`<`, `<=`, `>`, `>=`, `!=`, a walk of the whole index) on an
+index kept as a tree: a `UNIQUE` one, a composite, any under `MVCCS_LOG_INDEX=0`.
+
+* **The store counts what takes a key from its node, or an index from its place**
+  (`tree_shapes`): a split, a key taken out, a `TRUNCATE`'s move, a drop. A walk asks
+  after each key whether that moved, and if it did goes down from the root again, for
+  the keys above the last one it handed out. Keys are in order and each is there once,
+  so no row comes twice and none is passed by; and it ends, because it hands a key out
+  every time. All six ranges are one walk over a span now (`bt_span_walk`).
+* **A composite's lower tree begins where its parent key says, asked at every descent**
+  (`bt_root`). The handle a cursor hands out was made before its callback ran, or before
+  the walk's own queued entries were mapped, and either could have given that tree a new
+  root. Half the rows of a key could be missing with one session and no split under any
+  walk.
+* **A walk of one key's entries goes on after the last it handed out** when entries went
+  back to the allocator meanwhile (`chain_frees`, `bt_chain_after`): the link it held
+  could be another key's record by then.
+* **A dropped index loses its root in the same hold as its pages**, so a walk that took
+  the store between the two does not go down into what is no node.
+
+A walk that is no longer cut short needs something else to end it. **A statement is not
+shown the rows it inserts itself, at any level** (`own_insert`): `READ COMMITTED` and the
+two that lock knew that already, `READ UNCOMMITTED` and `SNAPSHOT` did not, and a loop
+that inserts above where it stands would have run for ever. A `COMMIT` inside such a loop
+begins another transaction and changes nothing in this, but for `READ UNCOMMITTED`, which
+is shown what is committed and what is not, and so its own rows once it has committed
+them.
+
+And one fault found beside it, in 1.0.9's own work. A row names its old version for good,
+and `TRUNCATE` gives that version's place to another row. **A `REPEATABLE READ` of the
+first row alone, committed, then marked it as what the other row had become**; an `UPDATE`
+that met the other row's old version followed the mark to the wrong row and wrote nothing.
+A successor is born in the commit its predecessor died in, and that is asked before the
+mark is made (`succeeds`).
+
+And another, in the way of its own check. **Where `SERIALIZABLE` is the configured level
+a transaction that was over took the turn again at once** (`transaction_reset`), for
+whatever came next. A client that had committed and stayed connected, or had connected
+and said nothing, had it, and every other one waited ten seconds and was refused; the
+thread it had been served by kept it when it had gone. A turn is taken by a transaction's
+first statement or first row now, without the store in its hands (`turn_needed`), and
+given back with the transaction (`turn_give`). `update-check.cpp` section 12 and
+`Test/run-update-e2e.sh`, which asks a server so configured.
+
+`range-check.cpp` holds it: 68 checks -- the walk's own inserts and another session's
+under each of three indexes, an `UPDATE` that moves its key, loops that insert, a
+`TRUNCATE` or a drop in a walk's window, and writers at random -- of which 1.0.10 had 28
+wrong. It went red with each of thirteen rules taken out. What it costs: nothing that
+could be told from noise, of a whole walk, a range, a composite's and a lookup.
+
+Three things to know. A `SELECT` inside another statement's loop has the outer one's
+mark, so it is not shown what that loop inserted. A handle to a composite's lower tree
+that a `TRUNCATE` moved under stays in the old tree, which is kept whole until the
+statement is over. And `READ UNCOMMITTED` is as above.
 
 ## Build and run
 

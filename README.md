@@ -1053,6 +1053,18 @@ suite passes. Some things are known to be incomplete:
   table until a `TRUNCATE`. A machine that stops is another matter: a commit
   that returned is on the disk, but an index may be left in pieces with nothing
   to say so, and `TRUNCATE` puts it right (MVCCS-cicili/README.md, 1.0.6).
+- **A range read through an index hands out every row, whatever is written meanwhile
+  (1.0.11).** Through 1.0.10 a walk of a `UNIQUE` or composite index ended early when
+  the node it stood in split -- by another session's insert, or by its own statement:
+  `UPDATE t SET id = id + 1000 WHERE id >= 200` wrote 34 of 41 rows and said nothing.
+  A composite's lower column could miss half its rows with one session. And a
+  statement is not shown the rows it inserts itself, at any level, so a loop that
+  inserts into the table it reads ends. `MVCCS-cicili/range-check.cpp`,
+  MVCCS-cicili/README.md, 1.0.11.
+- **A server configured to `SERIALIZABLE` serves more than one client (1.0.11).** The
+  level is one transaction at a time, and through 1.0.10 a client that had committed and
+  stayed connected still had the turn: every other one waited `lock_wait_timeout_ms`
+  and was refused. The turn ends with the transaction now. doc/transaction.md.
 - **`auto_commit(true)` holds until it is turned off (1.0.10).** Through 1.0.9 the
   setting was the transaction's, which the commit it asked for ended: of three
   inserts after it, one was in the table when the connection had gone. It is the

@@ -699,6 +699,8 @@
     ;; since; 0 with none: what a write at REPEATABLE READ asks (row_take)
     (member time_t first_time)
     (member IsolationLevel isolation_level)
+    ;; 1 while it has the turn that SERIALIZABLE is
+    (member int turn)
     (member TxnEntry * ctx_head)
     (member TxnEntry * ctx_tail)
     ;; its entry among the open reads while it is open at SNAPSHOT
@@ -987,42 +989,56 @@
           (set (-> t init_time) (version_time))
           (snapshot_list (aof (-> t snapshot)) (cast int64_t (-> t init_time))))))
 
-  (func set_isolation_level ((Transaction * t) (IsolationLevel iso_lvl)) (out void)
-    (if (== (-> t isolation_level) iso_lvl) (return))
-
+  ;; THE TURN IS A TRANSACTION'S THAT HAS BEGUN (1.0.11). It is taken when the
+  ;; level is asked for, or by the first statement or stage of a transaction
+  ;; whose level was SERIALIZABLE from the start (turn_needed), and it ends with
+  ;; the transaction. Through 1.0.10 a transaction that was over went back to
+  ;; the default level by asking for it: on a server whose configured level is
+  ;; SERIALIZABLE that took the turn again, for the next transaction, whenever
+  ;; it came. A client that had committed and stayed, or had connected and said
+  ;; nothing, kept every other one out, and so did its thread once it had gone.
+  (func turn_give ((Transaction * t)) (out void)
+    (if (== (-> t turn) 0) (return))
     (pthread_mutex_lock (aof serialize_access))
-    (let ((bool was_serializable . #'(== (-> t isolation_level) SERIALIZABLE)))
-      (if (and was_serializable (> serialize_counter 0))
-          (set serialize_counter (- serialize_counter 1)))
+    (set (-> t turn) 0)
+    (if (> serialize_counter 0)
+        (set serialize_counter (- serialize_counter 1)))
+    (pthread_mutex_unlock (aof serialize_access))
+    (pthread_cond_signal (aof serialize_cv)))
 
-      (if (== iso_lvl SERIALIZABLE)
-          (block
-            ;; BOUNDED, like a row lock: an unbounded wait turns one silent
-            ;; client into every other connection's hang.
-            (let ((int waited_ms . 0)
-                  (bool got . #t))
-              (while (!= serialize_counter 0)
-                (if (and (> lock_wait_timeout_ms 0) (>= waited_ms lock_wait_timeout_ms))
-                    (block (set got #f) break))
-                (pthread_mutex_unlock (aof serialize_access))
-                (usleep 10000)
-                (set waited_ms (+ waited_ms 10))
-                (pthread_mutex_lock (aof serialize_access)))
-              (if (not got)
-                  (block
-                    (pthread_mutex_unlock (aof serialize_access))
-                    (if was_serializable (pthread_cond_signal (aof serialize_cv)))
-                    (throw* (MemoryException "serializable wait timeout"))))
-              (set serialize_counter (+ serialize_counter 1)))))
+  ;; whether T has the turn, waited for. BOUNDED, like a row lock: an unbounded
+  ;; wait turns one silent client into every other connection's hang
+  (func turn_wait ((Transaction * t)) (out bool)
+    (if (!= (-> t turn) 0) (return #t))
+    (pthread_mutex_lock (aof serialize_access))
+    (let ((int waited_ms . 0))
+      (while (!= serialize_counter 0)
+        (if (and (> lock_wait_timeout_ms 0) (>= waited_ms lock_wait_timeout_ms))
+            (block
+              (pthread_mutex_unlock (aof serialize_access))
+              (return #f)))
+        (pthread_mutex_unlock (aof serialize_access))
+        (usleep 10000)
+        (set waited_ms (+ waited_ms 10))
+        (pthread_mutex_lock (aof serialize_access))))
+    (set serialize_counter (+ serialize_counter 1))
+    (set (-> t turn) 1)
+    ;; what was committed before the turn came is no conflict
+    (set (-> t first_time) (cast time_t 0))
+    (pthread_mutex_unlock (aof serialize_access))
+    (return #t))
 
-      (set (-> t isolation_level) iso_lvl)
-      ;; at the levels that ask it, from here on: a turn at SERIALIZABLE was
-      ;; waited for, and what was committed before it is no conflict
-      (if (or (== iso_lvl REPEATABLE_READ) (== iso_lvl SERIALIZABLE))
-          (set (-> t first_time) (cast time_t 0)))
-      (pthread_mutex_unlock (aof serialize_access))
-      (snapshot_mark t)
-      (if was_serializable (pthread_cond_signal (aof serialize_cv)))))
+  (func set_isolation_level ((Transaction * t) (IsolationLevel iso_lvl)) (out void)
+    (if (!= iso_lvl SERIALIZABLE)
+        (turn_give t)
+      (if (not (turn_wait t))
+          (throw* (MemoryException "serializable wait timeout"))))
+    (if (== (-> t isolation_level) iso_lvl) (return))
+    (set (-> t isolation_level) iso_lvl)
+    ;; at the levels that ask it, from here on
+    (if (or (== iso_lvl REPEATABLE_READ) (== iso_lvl SERIALIZABLE))
+        (set (-> t first_time) (cast time_t 0)))
+    (snapshot_mark t))
 
   ;; nonzero while this thread's cursors pass by the rows another transaction
   ;; has in hand, until the transaction's end: engine_skip_held
@@ -1040,8 +1056,11 @@
     ;; first row to its last
     ;; the default again, not the last transaction's. Whether a call is
     ;; committed is the connection's and not kept here: a server asks its own
-    ;; (ziguratip/loadzigurat.cpp), and the engine commits nothing by itself
-    (set_isolation_level t default_isolation_level)
+    ;; (ziguratip/loadzigurat.cpp), and the engine commits nothing by itself.
+    ;; Where the default is SERIALIZABLE its turn is asked for when there is
+    ;; something to do in it (turn_needed)
+    (turn_give t)
+    (set (-> t isolation_level) default_isolation_level)
     ;; over, or begun afresh: its snapshot with it
     (snapshot_mark t))
 
@@ -1102,6 +1121,12 @@
     ;; how many times a page has changed hands (page_rekey): a walk whose
     ;; snapshot of its pages is older asks each page whose it is
     (member int64_t page_moves)
+    ;; how many times a key of a tree has changed its node, or a tree its
+    ;; place: a walk that finds it moved goes down again from the root --
+    ;; see "A WALK AND THE SPLIT UNDER IT". And how many times the entries of
+    ;; a key went back to the allocator while a walk could stand in them
+    (member int64_t tree_shapes)
+    (member int64_t chain_frees)
     ;; when an index was last moved off the pages that wait under
     ;; DOOMED_HASHKEY, 0 when none waits -- see "TRUNCATE BESIDE OTHER
     ;; SESSIONS"
@@ -1528,6 +1553,7 @@
   ;; (1.0.9): REPEATABLE READ and SERIALIZABLE keep locks, and SNAPSHOT reads
   ;; as of the transaction's beginning.
   (decl) (func stage_needs_transaction ((Memory * m)) (out void))
+  (decl) (func turn_needed ((Memory * m)) (out void))
   (struct Statement
     (member bool mine_)
     ;; its entry among the open reads: a TRUNCATE keeps what it may still
@@ -1545,6 +1571,7 @@
                         (or (== (-> tl_txn isolation_level) REPEATABLE_READ)
                             (== (-> tl_txn isolation_level) SERIALIZABLE)))
                     (stage_needs_transaction mem))
+                (turn_needed mem)
                 ;; a random positive query id, so an update cursor can tell
                 ;; its own freshly inserted rows from the rows it is walking
                 (let ((uint64_t drawn . 0))
@@ -2515,6 +2542,7 @@
           (set (-> tl_txn query_id) 0)
           (set (-> tl_txn query_time) (cast time_t 0))
           (set (-> tl_txn isolation_level) READ_COMMITTED)
+          (set (-> tl_txn turn) 0)
           (set (-> tl_txn ctx_head) nil)
           (set (-> tl_txn ctx_tail) nil)
           (set ($ (-> tl_txn snapshot) since) 0)))
@@ -2551,6 +2579,19 @@
     (set (-> tl_txn init_time) (version_time))
     (transaction_record m))
 
+  ;; THE TURN A STATEMENT OR A STAGE NEEDS where the default is SERIALIZABLE:
+  ;; nobody asked for the level, so nobody has waited yet. The guard, held,
+  ;; is given back meanwhile, or whoever has the turn could not commit
+  (func turn_needed ((Memory * m)) (out void)
+    (if (or (== tl_txn nil) (not (-> m initialized))) (return))
+    (if (or (!= (-> tl_txn isolation_level) SERIALIZABLE) (!= (-> tl_txn turn) 0)) (return))
+    (let ((Streams * held . #'(cast (Streams *) tl_streams_held))
+          (bool got . #f))
+      (if (!= held nil) ((-> held unlock)))
+      (set got (turn_wait tl_txn))
+      (if (!= held nil) ((-> held lock)))
+      (if (not got) (throw* (MemoryException "serializable wait timeout")))))
+
   (func transaction_context_clear ((Transaction * t)) (out void)
     (let ((TxnEntry * e . #'(-> t ctx_head)))
       (while (!= e nil)
@@ -2586,6 +2627,20 @@
   ;; version that is staged carries its stager's real query id in the
   ;; same field, which is why every guard below requires the settled
   ;; state before the field means an address.
+  ;;
+  ;; A SUCCESSOR IS BORN IN THE COMMIT ITS PREDECESSOR DIED IN (1.0.11,
+  ;; succeeds). A row names its old version for good, and
+  ;; TRUNCATE gives that one's place to the next row of the table: the address
+  ;; is then a stranger's. A REPEATABLE READ of the first row alone puts it in
+  ;; its transaction's list, and at that commit the row was stamped as what the
+  ;; stranger had become. An UPDATE that had met the stranger's old version
+  ;; followed the stamp to the wrong row, found it written, and wrote nothing:
+  ;; a committed UPDATE lost, and nobody told.
+  (func succeeds ((const Control * next) (const Control * prev)) (out bool)
+    (return (== (-> prev modify_time)
+                ;; made and superseded in one transaction, it has no birth
+                (? (!= (-> next create_time) (cast time_t 0)) (-> next create_time) (-> next modify_time)))))
+
   (func stamp_successor ((Memory * m) (const Pointer * p)) (out void)
     (let ((Control control))
       (control_clear (aof control))
@@ -2610,7 +2665,8 @@
         (if (and (== ($ pc online_state) ROW_NONE)
                  (and (== ($ pc online_lock) LOCK_NONE)
                       (and (== ($ pc offline_state) ROW_UPDATED)
-                           (== ($ pc transaction_id) (cast size_t 0)))))
+                           (and (== ($ pc transaction_id) (cast size_t 0))
+                                (succeeds (aof control) (aof pc))))))
             (block
               (set ($ pc query_id) (-> p address))
               (dump_control m (aof prev) (aof pc)))))))
@@ -2864,6 +2920,19 @@
         (return #f))
     (return #t))
 
+  ;; AN INSERT OF THE STATEMENT UNDER WAY is hidden from it, at every level
+  ;; (1.0.11): a statement works on what was there when it began, or an INSERT
+  ;; from a SELECT of its own table never ends. Through 1.0.10 two levels
+  ;; showed it, READ UNCOMMITTED and SNAPSHOT, and such a loop over an index
+  ;; ended when the fault above bt_dependent_of cut it short. The statement
+  ;; is the outermost one: a SELECT inside a loop asks as the loop does
+  (func own_insert ((const Control * c)) (out bool)
+    (return (and (and (== (-> c online_state) ROW_INSERTED)
+                      (!= (-> c online_lock) LOCK_NONE))
+                 (and (and (!= tl_txn nil) (== (-> c transaction_id) (-> tl_txn id)))
+                      (and (> (-> tl_txn query_time) (cast time_t 0))
+                           (== (-> tl_txn query_id) (-> c query_id)))))))
+
   ;; the READ COMMITTED reader: answers without waiting for anything
   (func read_committed ((Memory * m) (const Pointer * p) (Control * c)) (out bool)
     (load_control m p c)
@@ -2872,10 +2941,7 @@
                (== (-> c transaction_id) (-> t id)))
           (block
             ;; an insert THIS query made is hidden from it
-            (if (and (== (-> c online_state) ROW_INSERTED)
-                     (and (> (-> t query_time) (cast time_t 0))
-                          (== (-> t query_id) (-> c query_id))))
-                (return #f))
+            (if (own_insert c) (return #f))
             ;; superseded or removed by us
             (if (or (== (-> c online_state) ROW_UPDATED)
                     (== (-> c online_state) ROW_DELETED))
@@ -2905,8 +2971,14 @@
   (func snapshot_sees ((Memory * m) (const Pointer * p) (Control * c)) (out bool)
     (load_control m p c)
     (if (and (> (-> c transaction_id) 0) (== (-> c transaction_id) (-> tl_txn id)))
-        (return (== (-> c online_state) ROW_INSERTED)))
-    (return (alive_at c (-> tl_txn init_time))))
+        (return (and (== (-> c online_state) ROW_INSERTED) (not (own_insert c)))))
+    ;; the moment the transaction began -- or the statement, where a COMMIT
+    ;; inside its loop has begun another since (1.0.11): what that commit made
+    ;; is no older than the statement for being committed
+    (let ((time_t at . #'(-> tl_txn init_time)))
+      (if (and (> (-> tl_txn query_time) (cast time_t 0)) (< (-> tl_txn query_time) at))
+          (set at (-> tl_txn query_time)))
+      (return (alive_at c at))))
 
   ;; ==================================================================
   ;; TWO SESSIONS AND ONE ROW (1.0.9)
@@ -3057,9 +3129,12 @@
 
       (cond
         ((== level READ_UNCOMMITTED)
-         (if (or (and (== offline_state ROW_NONE) (== online_state ROW_INSERTED))
-                 (and (== offline_state ROW_INSERTED) (== online_state ROW_NONE)))
-             (set is_visible #t)))
+         (cond
+           ((and (== offline_state ROW_INSERTED) (== online_state ROW_NONE))
+            (set is_visible #t))
+           ((and (== offline_state ROW_NONE) (== online_state ROW_INSERTED))
+            (load_control m p (aof control))
+            (set is_visible (not (own_insert (aof control)))))))
 
         ;; the two levels that lock their rows ask as READ COMMITTED does, and
         ;; the row is taken when it is handed out (row_current)
@@ -3128,7 +3203,9 @@
                           (Control sc))
                       (control_clear (aof sc))
                       (load_control m (aof sp) (aof sc))
-                      ;; the proof: a true successor points back at us
+                      ;; the proof: a true successor points back at us. (That it
+                      ;; was born as we died is asked where the stamp is made:
+                      ;; succeeds)
                       (if (== ($ sc reference_address) (-> p address))
                           (block
                             (if (== succ brent_mark) (return hops))
@@ -3157,6 +3234,7 @@
   ;; callback called a second time with every row it had been through.
   (func row_current ((Memory * m) (Pointer * p)) (out bool)
     (stage_needs_transaction m)
+    (turn_needed m)
     (while #t
       (let ((Control control))
         (control_clear (aof control))
@@ -3535,9 +3613,12 @@
 
                                     (cond
                                       ((== level READ_UNCOMMITTED)
-                                       (if (or (and (== offline_state ROW_NONE) (== online_state ROW_INSERTED))
-                                               (and (== offline_state ROW_INSERTED) (== online_state ROW_NONE)))
-                                           (set do_callback #t)))
+                                       (cond
+                                         ((and (== offline_state ROW_INSERTED) (== online_state ROW_NONE))
+                                          (set do_callback #t))
+                                         ((and (== offline_state ROW_NONE) (== online_state ROW_INSERTED))
+                                          (load_control m (aof pointer) (aof control))
+                                          (set do_callback (not (own_insert (aof control)))))))
 
                                       ((or (== level READ_COMMITTED)
                                            (or (== level REPEATABLE_READ) (== level SERIALIZABLE)))
@@ -3676,6 +3757,7 @@
   ;; from before of, whichever version it now has in hand.
   (func row_take ((Memory * m) (const Pointer * p)) (out bool)
     (stage_needs_transaction m)
+    (turn_needed m)
     (let ((Control control)
           (IsolationLevel level . #'(-> tl_txn isolation_level))
           (bool again . #'(or (== level READ_UNCOMMITTED) (== level READ_COMMITTED)))
@@ -3779,6 +3861,11 @@
 
   (func online_insert ((Memory * m) (const uint8_t * hash_key) (BaseTable * obj)) (out void)
     ((-> obj prepare))
+    ;; before the guard: whoever has the turn needs it to commit
+    (if (and (== default_isolation_level SERIALIZABLE) (-> m initialized))
+        (block
+          (stage_needs_transaction m)
+          (turn_needed m)))
     ;; obj->map() below is this row's indexes; their guard nests inside
     ;; this one and does nothing -- the whole reason Streams exists
     (letin* ((streams (Streams m)))
@@ -4470,6 +4557,8 @@
     (intern_key FREE_HASHKEY)
     (intern_key DOOMED_HASHKEY)
     (set (-> m page_moves) 0)
+    (set (-> m tree_shapes) 0)
+    (set (-> m chain_frees) 0)
     (set (-> m doomed_at) 0)
     (set (-> m cut) 0)
     (set (-> m cut_tables) nil)
@@ -4979,6 +5068,13 @@
   ;; a dependent level, built on the stack per descent exactly as the
   ;; original builds its dependent_index: same store, same tuning, the
   ;; shared dependent hash key, one column fewer, and no catalogue
+  ;;
+  ;; ITS ROOT IS THE PARENT KEY'S, AND MOVES (1.0.11): a root that splits is
+  ;; written to the key's record, and to the struct in the hands of whoever
+  ;; split it. A handle a cursor hands out is another, so it is told where that
+  ;; record is (bt_dependent_of) and every descent reads the root there
+  ;; (bt_root). RECORD_POINTER names it: a dependent has no row in the
+  ;; catalogue, which is what the field is on any other index.
   (func bt_dependent ((BTreeIndex * idx) (int64_t root)) (out BTreeIndex)
     (let ((BTreeIndex dep))
       (set ($ dep m) (-> idx m))
@@ -5220,14 +5316,23 @@
       ((-> (-> m hexmap_io) flush))
       ((-> (-> m data_io) flush))))
 
-  ;; the entries from START on, to VCB: with SEEN 1 those this statement
-  ;; sees, with 0 every one, and VCB asks what it wants of them
-  (func bt_walk_values_from ((BTreeIndex * idx) (int64_t start) (int seen) (void * ctx)
+  ;; WHERE A WALK OF KEY K'S ENTRIES GOES ON when entries went back to the
+  ;; allocator in its callback's window (1.0.11): after the entry it handed
+  ;; out last, or at the one it held next, whichever the chain still has, and
+  ;; nowhere (-1) when neither is there. Through 1.0.10 it followed the link
+  ;; it held, whose record could be another key's by then, and went on in that
+  ;; key's entries. Below, with bt_find_key
+  (decl) (func bt_chain_after ((BTreeIndex * idx) (int64_t k) (int64_t last) (int64_t next)) (out int64_t))
+
+  ;; the entries from START on, to VCB: with SEEN 1 those of key K this
+  ;; statement sees, with 0 every one, and VCB asks what it wants of them
+  (func bt_walk_values_from ((BTreeIndex * idx) (int64_t start) (int seen) (int64_t k) (void * ctx)
                              (func vcb ((void * c) (int64_t counter) (BTValue * v)) (out bool)))
         (out void)
     (let ((Memory * m . #'(-> idx m))
           (int64_t counter . -1)
           (int64_t tmp . start)
+          (int64_t frees . #'(-> (-> idx m) chain_frees))
           ;; Brent's cycle check, in three integers: remember a mark, double
           ;; the distance each time it is moved, and a link that comes back
           ;; to the mark is a chain pointing into itself -- a torn edit's
@@ -5266,12 +5371,17 @@
                 (set ($ v pointer) pointer)
                 (set counter (+ counter 1))
                 (if (not (vcb ctx counter (aof v)))
-                    (return))))))))
+                    (return))
+                (if (and (!= seen 0) (!= frees (-> m chain_frees)))
+                    (block
+                      (set frees (-> m chain_frees))
+                      (set brent_mark -2 brent_steps 0 brent_limit 2)
+                      (set tmp (bt_chain_after idx k ($ pointer address) tmp))))))))))
 
   (func bt_walk_values ((BTreeIndex * idx) (BTKey * key) (void * ctx)
                         (func vcb ((void * c) (int64_t counter) (BTValue * v)) (out bool)))
         (out void)
-    (bt_walk_values_from idx (-> key values_address) 1 ctx vcb))
+    (bt_walk_values_from idx (-> key values_address) 1 (-> key key) ctx vcb))
 
   ;; ---- the tail append ----------------------------------------------
   ;; THE TAIL APPEND. A node's keys are a linked list read from its head,
@@ -5753,6 +5863,8 @@
           (int64_t upper . #'(- (-> node degree) (+ (-> idx min_degree) 1))))
       ;; its upper half becomes the rightmost leaf, if it was that
       (bt_tail_forget idx ($ (-> node pointer) address))
+      ;; and a walk that stands in it is to go down again
+      (set (-> m tree_shapes) (+ (-> m tree_shapes) 1))
       (bt_node_clear (aof new_node))
       ;; the upper half is the same kind of node as the half it came from
       (set ($ new_node is_internal) (-> node is_internal))
@@ -5955,7 +6067,7 @@
                      (let ((BTUniqCtx uc))
                        (set ($ uc idx) idx)
                        (set ($ uc mine) -1)
-                       (bt_walk_values_from idx ($ cur values_address) 0
+                       (bt_walk_values_from idx ($ cur values_address) 0 k
                                             (cast (void *) (aof uc)) bt_uniq_cb)))
                  (if (== (-> idx levels) 1)
                      (bt_insert_value idx (aof cur) value))
@@ -6006,6 +6118,7 @@
 
   ;; every entry under the whole tuple KS, one word a level, seen or not:
   ;; nothing where a level does not hold its key
+  (decl) (func bt_root ((BTreeIndex * idx)) (out int64_t))
   (decl) (func bt_find_key ((BTreeIndex * idx) (int64_t node_address) (int64_t k)
                             (BTKey * out)) (out bool))
   (decl) (func bt_walk_tuple ((BTreeIndex * idx) (const int64_t * ks) (void * ctx)
@@ -6019,7 +6132,7 @@
       (bt_key_clear (aof keyrec))
       (if (not (bt_find_key idx (-> idx root_address) (nth 0 ks) (aof keyrec))) (return))
       (if (== (-> idx levels) 1)
-          (bt_walk_values_from idx ($ keyrec values_address) 0 ctx vcb)
+          (bt_walk_values_from idx ($ keyrec values_address) 0 (nth 0 ks) ctx vcb)
         (if (> ($ keyrec dependents_address) -1)
             (let ((BTreeIndex dep . #'(bt_dependent idx ($ keyrec dependents_address))))
               (bt_walk_tuple (aof dep) (aof (nth 1 ks)) ctx vcb))))))
@@ -6396,11 +6509,11 @@
                               (and (== (-> mark idx) idx)
                                    (and (== (-> mark key) k)
                                         (> (-> mark addr) -1))))
-                         (bt_walk_values_from idx (-> mark addr) 0
+                         (bt_walk_values_from idx (-> mark addr) 0 k
                                               (cast (void *) (aof uc)) bt_unmap_vcb)))
                  ;; the hint missed, or there was none: the head answers
                  (if (== ($ uc found) -1)
-                     (bt_walk_values_from idx ($ cur values_address) 0
+                     (bt_walk_values_from idx ($ cur values_address) 0 k
                                           (cast (void *) (aof uc)) bt_unmap_vcb))
                  (if (!= tl_txn nil)
                      (if (> ($ uc found) -1)
@@ -6462,6 +6575,37 @@
                    (block
                      (set found (bt_find_key idx ($ cur right_node_address) k out))
                      (set stop 1))))))))
+      (return found)))
+
+  (func bt_chain_after ((BTreeIndex * idx) (int64_t k) (int64_t last) (int64_t next)) (out int64_t)
+    (let ((Memory * m . #'(-> idx m))
+          (int64_t root . #'(bt_root idx))
+          (int64_t found . -1)
+          (int64_t brent_mark . -2)
+          (int64_t brent_steps . 0)
+          (int64_t brent_limit . 2)
+          (BTKey keyrec))
+      (bt_key_clear (aof keyrec))
+      (if (<= root -1) (return -1))
+      (if (not (bt_find_key idx root k (aof keyrec))) (return -1))
+      (let ((int64_t tmp . #'($ keyrec values_address)))
+        (while (> tmp -1)
+          (if (or (not (chain_resolves m tmp)) (== tmp brent_mark)) break)
+          (set brent_steps (+ brent_steps 1))
+          (if (== brent_steps brent_limit)
+              (block
+                (set brent_mark tmp)
+                (set brent_steps 0)
+                (set brent_limit (* brent_limit 2))))
+          (let ((Pointer pointer . #'(pointer_at m (-> idx hash_key) tmp))
+                (BTValue v))
+            (let ((binarystream * io . #'(data_in m)))
+              (if (not ((-> io good))) ((-> io clear)))
+              ((-> io seekg) (ptr_data (aof pointer)) std::ios::beg)
+              (($ v unpack) (cof io)))
+            (if (== tmp last) (return ($ v next_address)))
+            (if (== tmp next) (set found next))
+            (set tmp ($ v next_address)))))
       (return found)))
 
   ;; the composite unmap: descend the levels to the innermost tree and
@@ -6711,13 +6855,91 @@
           (log_unmap_key (log_of idx) k)
           (return)))
     (letin* ((streams (Streams (-> idx m))))
-      ;; deletes and combines can move the rightmost leaf
+      ;; deletes and combines can move the rightmost leaf, and any key
       (bt_tail_forget idx -1)
+      (set (-> (-> idx m) tree_shapes) (+ (-> (-> idx m) tree_shapes) 1))
+      (set (-> (-> idx m) chain_frees) (+ (-> (-> idx m) chain_frees) 1))
       (if (> (-> idx root_address) -1)
           (let ((BTNode root))
             (bt_node_read idx (-> idx root_address) (aof root))
             (bt_unmap_key_rec idx nil nil (aof root) k)))
       (cast void 0)))
+
+  ;; ==================================================================
+  ;; A WALK AND THE SPLIT UNDER IT (1.0.11)
+  ;;
+  ;; A cursor gives the guard back around its callback, or its writer could
+  ;; never write. In that window a node may split -- by another session, or by
+  ;; the callback itself, whose UPDATE of the very key it walks puts a new
+  ;; entry in the tree for every row. A split keeps every key's record and
+  ;; links it anew: the lower half stays in the node, the middle key goes up,
+  ;; the upper half goes to a node of its own. A walk that stands in the lower
+  ;; half finds its last key's right link empty, takes the node for finished
+  ;; and goes on above -- past the whole upper half. Nothing was refused and
+  ;; nothing said: of `UPDATE t SET id = id + 1000 WHERE id >= 200' over 41
+  ;; rows, 34 were written, at every level.
+  ;;
+  ;; So the store counts what takes a key from its node, or an index from its
+  ;; place (tree_shapes: a split, a key taken out, a TRUNCATE's move, a drop),
+  ;; and a walk asks after each key it handed out whether that moved. If it
+  ;; did, the walk lets go of every node it holds and goes down from the root
+  ;; again, for the keys above the last one it handed out. The keys are in
+  ;; order and each is there once, so nothing is handed twice and nothing
+  ;; passed by, however often it begins again; and it ends, because it hands a
+  ;; key out every time. Every cursor of a range is this one walk over a span.
+  ;;
+  ;; A LOWER LEVEL'S ROOT is read anew at every descent, the first one too
+  ;; (bt_root): the handle was made before the callback ran, or before the
+  ;; walk's own queued entries were mapped, and either can have grown it a new
+  ;; root. Read once, half the rows of a composite's key were missing with one
+  ;; session and no split under any walk.
+  ;;
+  ;; What ends such a walk is the statement's own mark: rows it inserts itself
+  ;; are not shown to it, at any level (own_insert). Through 1.0.10 they were
+  ;; at READ UNCOMMITTED and SNAPSHOT, and a loop that inserts above where it
+  ;; stands ended only because its split cut it short.
+  ;; ==================================================================
+  (func bt_dependent_of ((BTreeIndex * idx) (BTKey * key)) (out BTreeIndex)
+    (let ((BTreeIndex dep . #'(bt_dependent idx (-> key dependents_address))))
+      (set ($ dep record_pointer) (-> key pointer))
+      (return dep)))
+
+  ;; where IDX's tree begins now, -1 for nowhere. Under the guard. The parent
+  ;; key's record keeps its address through every split; one that is a record
+  ;; no more went with the whole index (bt_drop_storage). After a TRUNCATE it
+  ;; is the old tree's, kept whole for as long as this statement is open
+  ;; (doomed_release), and the lower walk stays in it
+  (func bt_root ((BTreeIndex * idx)) (out int64_t)
+    (if (or (== (-> idx is_dependent) 0) (== ($ (-> idx record_pointer) hash_key) nil))
+        (return (-> idx root_address)))
+    (if (not (key_record_holds (-> idx m) ($ (-> idx record_pointer) hash_key) ($ (-> idx record_pointer) address)))
+        (return -1))
+    (let ((BTreeIndex parent)
+          (BTKey key))
+      (set ($ parent m) (-> idx m))
+      (set ($ parent hash_key) ($ (-> idx record_pointer) hash_key))
+      (bt_key_read (aof parent) ($ (-> idx record_pointer) address) (aof key))
+      (return ($ key dependents_address))))
+
+  ;; the keys a walk is after: from LOW to HIGH, either bound in it or not,
+  ;; and with SKIP all but HELD. No bound is the least or the greatest key,
+  ;; in it: a key of that value is a key. SHAPES is what the store counted as
+  ;; the descent began
+  (struct BTSpan
+    (member int64_t low)
+    (member int low_in)
+    (member int64_t high)
+    (member int high_in)
+    (member int skip)
+    (member int64_t held)
+    (member int64_t shapes))
+
+  (func bt_span_all () (out BTSpan)
+    (let ((BTSpan s))
+      (set ($ s low) INT64_MIN ($ s low_in) 1
+           ($ s high) INT64_MAX ($ s high_in) 1
+           ($ s skip) 0 ($ s held) 0 ($ s shapes) 0)
+      (return s)))
 
   ;; ---- the in-order key walk every cursor is built on ----------------
   ;;
@@ -6843,14 +7065,100 @@
             ;; also be a new unlocked window in the machinery ZiguratIP#33
             ;; was fixed in, and it is not free to add.
             (if (> (-> key dependents_address) -1)
-                (let ((BTreeIndex dep . #'(bt_dependent idx (-> key dependents_address))))
+                (let ((BTreeIndex dep . #'(bt_dependent_of idx key)))
                   (set cont ((-> em dcb) (-> em user) (aof dep))))))
         (set cont (bt_cursor_output idx key (-> em user) (-> em rcb))))
       (set (-> em cont) (? cont 1 0))
       (return cont)))
 
-  (func bt_emit_kcb ((void * c) (BTKey * key)) (out bool)
-    (return (bt_emit_key (cast (BTEmit *) c) key)))
+  ;; the keys of the node at NODE_ADDRESS and below it that S spans, in
+  ;; order, to EM. 1 when they are out, 0 when the callback stopped it, 2 when
+  ;; the tree moved under the last one and the walk is to go down again.
+  ;; The links tear as a value chain's do (bt_walk_keys_rec's two checks)
+  (decl) (func bt_span_rec ((BTreeIndex * idx) (int64_t node_address) (BTSpan * s) (BTEmit * em)) (out int))
+  (func bt_span_rec ((BTreeIndex * idx) (int64_t node_address) (BTSpan * s) (BTEmit * em)) (out int)
+    (let ((Memory * m . #'(-> idx m))
+          (BTNode node)
+          (int below . 1)
+          (int64_t brent_mark . -2)
+          (int64_t brent_steps . 0)
+          (int64_t brent_limit . 2))
+      (bt_node_read idx node_address (aof node))
+      (let ((int64_t tmp . #'($ node keys_address)))
+        (if (and (== tmp 0) (== ($ node degree) 0))
+            (set tmp -1))
+        (while (> tmp -1)
+          (if (not (chain_resolves m tmp)) break)
+          (if (== tmp brent_mark) break)
+          (set brent_steps (+ brent_steps 1))
+          (if (== brent_steps brent_limit)
+              (block
+                (set brent_mark tmp)
+                (set brent_steps 0)
+                (set brent_limit (* brent_limit 2))))
+          (let ((BTKey cur)
+                (int r . 1))
+            (bt_key_read idx tmp (aof cur))
+            (set tmp ($ cur right_address))
+            (if (== below 1)
+                (block
+                  (if (or (< ($ cur key) (-> s low))
+                          (and (== ($ cur key) (-> s low)) (== (-> s low_in) 0)))
+                      ;; not there yet: the last key's right child is all
+                      ;; that is left of this node, or its next key is asked
+                      (block
+                        (if (and (!= ($ node is_internal) 0) (== tmp -1))
+                            (return (bt_span_rec idx ($ cur right_node_address) s em)))
+                        continue))
+                  ;; the first key in it: what is left of it may be as well
+                  (set below 0)
+                  (if (!= ($ node is_internal) 0)
+                      (block
+                        (set r (bt_span_rec idx ($ cur left_node_address) s em))
+                        (if (!= r 1) (return r))))))
+            (if (or (> ($ cur key) (-> s high))
+                    (and (== ($ cur key) (-> s high)) (== (-> s high_in) 0)))
+                (return 1))
+            (if (or (== (-> s skip) 0) (!= ($ cur key) (-> s held)))
+                (block
+                  (if (not (bt_emit_key em (aof cur)))
+                      (return 0))
+                  (if (!= (-> m tree_shapes) (-> s shapes))
+                      (block
+                        (set (-> s low) ($ cur key))
+                        (set (-> s low_in) 0)
+                        (return 2)))))
+            (if (!= ($ node is_internal) 0)
+                (block
+                  (set r (bt_span_rec idx ($ cur right_node_address) s em))
+                  (if (!= r 1) (return r))))))))
+    (return 1))
+
+  ;; S of IDX to EM, down from the root as often as it takes. Under the guard
+  (func bt_span_walk ((BTreeIndex * idx) (BTSpan * s) (BTEmit * em)) (out void)
+    (while #t
+      (let ((int64_t root . #'(bt_root idx)))
+        (if (<= root -1) (return))
+        (set (-> s shapes) (-> (-> idx m) tree_shapes))
+        (if (!= (bt_span_rec idx root s em) 2) (return)))))
+
+  ;; S OF IDX TO A CURSOR'S CALLBACK, the statement and the guard around it. A
+  ;; read, so it asks for the shared side -- see bt_cursor_equal. True unless
+  ;; the callback stopped it
+  (func bt_span_rows ((BTreeIndex * idx) (BTSpan * s) (void * user)
+                      (func rcb ((void * c) (Pointer * p)) (out bool))) (out bool)
+    (let ((BTEmit em))
+      (set ($ em idx) idx)
+      (set ($ em user) user)
+      (set ($ em rcb) rcb)
+      (set ($ em dcb) bt_no_deps)
+      (set ($ em cont) 1)
+      (if (== 1 (reader_eligible (-> idx m))) (set tl_want_shared 1))
+      (letin* ((statement (Statement (-> idx m)))
+               (streams (Streams (-> idx m))))
+        (bt_span_walk idx s (aof em))
+        (cast void 0))
+      (return (== ($ em cont) 1))))
 
   ;; ---- the seven cursors ---------------------------------------------
   (func bt_cursor ((BTreeIndex * idx) (void * user)
@@ -6859,22 +7167,8 @@
     (idx_pending_apply)
     (if (== (-> idx root_address) LOG_ROOT)
         (return (log_cursor (log_of idx) LOG_ALL 0 user rcb)))
-    (let ((BTEmit em))
-      (set ($ em idx) idx)
-      (set ($ em user) user)
-      (set ($ em rcb) rcb)
-      (set ($ em dcb) bt_no_deps)
-      (set ($ em cont) 1)
-      ;; a read, so it asks for the shared side -- see bt_cursor_equal
-      (if (== 1 (reader_eligible (-> idx m))) (set tl_want_shared 1))
-      (letin* ((statement (Statement (-> idx m)))
-               (streams (Streams (-> idx m))))
-        (if (> (-> idx root_address) -1)
-            (block (bt_walk_keys_rec idx (-> idx root_address)
-                                     (cast (void *) (aof em)) bt_emit_kcb)
-                   (cast void 0)))
-        (cast void 0))
-      (return (== ($ em cont) 1))))
+    (let ((BTSpan s . #'(bt_span_all)))
+      (return (bt_span_rows idx (aof s) user rcb))))
 
   ;; the full walk handing DEPENDENT INDEXES to the callback -- the
   ;; composite counterpart of bt_cursor, as the variadic class shapes it
@@ -6892,10 +7186,8 @@
       (set ($ em cont) 1)
       (letin* ((statement (Statement (-> idx m)))
                (streams (Streams (-> idx m))))
-        (if (> (-> idx root_address) -1)
-            (block (bt_walk_keys_rec idx (-> idx root_address)
-                                     (cast (void *) (aof em)) bt_emit_kcb)
-                   (cast void 0)))
+        (let ((BTSpan s . #'(bt_span_all)))
+          (bt_span_walk idx (aof s) (aof em)))
         (cast void 0))
       (return (== ($ em cont) 1))))
 
@@ -6960,9 +7252,12 @@
       (if (== 1 (reader_eligible (-> idx m))) (set tl_want_shared 1))
       (letin* ((statement (Statement (-> idx m)))
                (streams (Streams (-> idx m))))
-        (if (> (-> idx root_address) -1)
-            (block (bt_equal_rec idx (-> idx root_address) k (aof em))
-                   (cast void 0)))
+        ;; one key, whose entries no split moves: only where it begins can
+        ;; have (bt_root)
+        (let ((int64_t root . #'(bt_root idx)))
+          (if (> root -1)
+              (block (bt_equal_rec idx root k (aof em))
+                     (cast void 0))))
         (cast void 0))
       (return (== ($ em cont) 1))))
 
@@ -6979,37 +7274,16 @@
       (set ($ em cont) 1)
       (letin* ((statement (Statement (-> idx m)))
                (streams (Streams (-> idx m))))
-        (if (> (-> idx root_address) -1)
-            (block (bt_equal_rec idx (-> idx root_address) k (aof em))
-                   (cast void 0)))
+        ;; one key, whose entries no split moves: only where it begins can
+        ;; have (bt_root)
+        (let ((int64_t root . #'(bt_root idx)))
+          (if (> root -1)
+              (block (bt_equal_rec idx root k (aof em))
+                     (cast void 0))))
         (cast void 0))
       (return (== ($ em cont) 1))))
 
-  ;; a full walk with one key held back
-  (decl) (func bt_not_equal_rec ((BTreeIndex * idx) (int64_t node_address) (int64_t k)
-                                 (BTEmit * em)) (out bool))
-  (func bt_not_equal_rec ((BTreeIndex * idx) (int64_t node_address) (int64_t k)
-                          (BTEmit * em)) (out bool)
-    (let ((BTNode node))
-      (bt_node_read idx node_address (aof node))
-      (let ((int64_t tmp . #'($ node keys_address))
-            (int64_t index . 0))
-        (while (> tmp -1)
-          (let ((BTKey cur))
-            (bt_key_read idx tmp (aof cur))
-            (set tmp ($ cur right_address))
-            (if (and (!= ($ node is_internal) 0) (== index 0))
-                (if (not (bt_not_equal_rec idx ($ cur left_node_address) k em))
-                    (return #f)))
-            (if (!= k ($ cur key))
-                (if (not (bt_emit_key em (aof cur)))
-                    (return #f)))
-            (if (!= ($ node is_internal) 0)
-                (if (not (bt_not_equal_rec idx ($ cur right_node_address) k em))
-                    (return #f))))
-          (set index (+ index 1)))))
-    (return #t))
-
+  ;; the ranges, and everything but one key: a span each
   (func bt_cursor_not_equal ((BTreeIndex * idx) (int64_t k) (void * user)
                              (func rcb ((void * c) (Pointer * p)) (out bool))) (out void)
     ;; this transaction's own queued entries reach the tree first
@@ -7018,51 +7292,9 @@
         (block
           (log_cursor (log_of idx) LOG_NE k user rcb)
           (return)))
-    (let ((BTEmit em))
-      (set ($ em idx) idx)
-      (set ($ em user) user)
-      (set ($ em rcb) rcb)
-      (set ($ em dcb) bt_no_deps)
-      (set ($ em cont) 1)
-      ;; a read, so it asks for the shared side -- see bt_cursor_equal
-      (if (== 1 (reader_eligible (-> idx m))) (set tl_want_shared 1))
-      (letin* ((statement (Statement (-> idx m)))
-               (streams (Streams (-> idx m))))
-        (if (> (-> idx root_address) -1)
-            (block (bt_not_equal_rec idx (-> idx root_address) k (aof em))
-                   (cast void 0)))
-        (cast void 0))))
-
-  ;; in order from the smallest key, stopped at the bound
-  (decl) (func bt_less_rec ((BTreeIndex * idx) (int64_t node_address) (int64_t k) (int or_equal)
-                            (BTEmit * em)) (out bool))
-  (func bt_less_rec ((BTreeIndex * idx) (int64_t node_address) (int64_t k) (int or_equal)
-                     (BTEmit * em)) (out bool)
-    (let ((BTNode node))
-      (bt_node_read idx node_address (aof node))
-      (let ((int64_t tmp . #'($ node keys_address))
-            (int64_t index . 0))
-        (while (> tmp -1)
-          (let ((BTKey cur))
-            (bt_key_read idx tmp (aof cur))
-            (set tmp ($ cur right_address))
-            (if (and (!= ($ node is_internal) 0) (== index 0))
-                (if (not (bt_less_rec idx ($ cur left_node_address) k or_equal em))
-                    (return #f)))
-            ;; at or above the bound: the straddling child is already walked
-            (if (== or_equal 0)
-                (if (not (< ($ cur key) k)) (return #t))
-              (if (< k ($ cur key)) (return #t)))
-            (if (not (bt_emit_key em (aof cur)))
-                (return #f))
-            ;; keys are distinct in the tree: once the bound itself has
-            ;; been emitted there is nothing above it left to match
-            (if (and (!= or_equal 0) (== k ($ cur key))) (return #t))
-            (if (!= ($ node is_internal) 0)
-                (if (not (bt_less_rec idx ($ cur right_node_address) k or_equal em))
-                    (return #f))))
-          (set index (+ index 1)))))
-    (return #t))
+    (let ((BTSpan s . #'(bt_span_all)))
+      (set ($ s skip) 1 ($ s held) k)
+      (bt_span_rows idx (aof s) user rcb)))
 
   (func bt_cursor_less_than ((BTreeIndex * idx) (int64_t k) (void * user)
                              (func rcb ((void * c) (Pointer * p)) (out bool))) (out void)
@@ -7072,133 +7304,45 @@
         (block
           (log_cursor (log_of idx) LOG_LT k user rcb)
           (return)))
-    (let ((BTEmit em))
-      (set ($ em idx) idx)
-      (set ($ em user) user)
-      (set ($ em rcb) rcb)
-      (set ($ em dcb) bt_no_deps)
-      (set ($ em cont) 1)
-      ;; a read, so it asks for the shared side -- see bt_cursor_equal
-      (if (== 1 (reader_eligible (-> idx m))) (set tl_want_shared 1))
-      (letin* ((statement (Statement (-> idx m)))
-               (streams (Streams (-> idx m))))
-        (if (> (-> idx root_address) -1)
-            (block (bt_less_rec idx (-> idx root_address) k 0 (aof em))
-                   (cast void 0)))
-        (cast void 0))))
+    (let ((BTSpan s . #'(bt_span_all)))
+      (set ($ s high) k ($ s high_in) 0)
+      (bt_span_rows idx (aof s) user rcb)))
 
   (func bt_cursor_less_than_equal ((BTreeIndex * idx) (int64_t k) (void * user)
-                                   (func rcb ((void * c) (Pointer * p)) (out bool))) (out void)
+                             (func rcb ((void * c) (Pointer * p)) (out bool))) (out void)
     ;; this transaction's own queued entries reach the tree first
     (idx_pending_apply)
     (if (== (-> idx root_address) LOG_ROOT)
         (block
           (log_cursor (log_of idx) LOG_LE k user rcb)
           (return)))
-    (let ((BTEmit em))
-      (set ($ em idx) idx)
-      (set ($ em user) user)
-      (set ($ em rcb) rcb)
-      (set ($ em dcb) bt_no_deps)
-      (set ($ em cont) 1)
-      ;; a read, so it asks for the shared side -- see bt_cursor_equal
-      (if (== 1 (reader_eligible (-> idx m))) (set tl_want_shared 1))
-      (letin* ((statement (Statement (-> idx m)))
-               (streams (Streams (-> idx m))))
-        (if (> (-> idx root_address) -1)
-            (block (bt_less_rec idx (-> idx root_address) k 1 (aof em))
-                   (cast void 0)))
-        (cast void 0))))
-
-  ;; skip forward to the bound, then walk in order to the end; only the
-  ;; first qualifying key needs its left child descended
-  (decl) (func bt_greater_rec ((BTreeIndex * idx) (int64_t node_address) (int64_t k) (int or_equal)
-                               (BTEmit * em)) (out bool))
-  (func bt_greater_rec ((BTreeIndex * idx) (int64_t node_address) (int64_t k) (int or_equal)
-                        (BTEmit * em)) (out bool)
-    (let ((BTNode node)
-          (int started . 0))
-      (bt_node_read idx node_address (aof node))
-      (let ((int64_t tmp . #'($ node keys_address)))
-        (while (> tmp -1)
-          (let ((BTKey cur)
-                (int below . 0))
-            (bt_key_read idx tmp (aof cur))
-            (set tmp ($ cur right_address))
-
-            (if (== started 0)
-                (block
-                  (if (== or_equal 0)
-                      (set below (? (not (< k ($ cur key))) 1 0))
-                    (set below (? (< ($ cur key) k) 1 0)))
-                  (if (== below 1)
-                      ;; still at or below the bound: the rightmost child
-                      ;; is the only one left once the keys run out
-                      (block
-                        (if (and (!= ($ node is_internal) 0)
-                                 (== ($ cur right_address) -1))
-                            (return (bt_greater_rec idx ($ cur right_node_address)
-                                                    k or_equal em)))
-                        continue))
-                  (set started 1)
-                  (if (!= ($ node is_internal) 0)
-                      (if (not (bt_greater_rec idx ($ cur left_node_address)
-                                               k or_equal em))
-                          (return #f)))))
-
-            (if (not (bt_emit_key em (aof cur)))
-                (return #f))
-            (if (!= ($ node is_internal) 0)
-                (if (not (bt_greater_rec idx ($ cur right_node_address)
-                                         k or_equal em))
-                    (return #f)))))))
-    (return #t))
+    (let ((BTSpan s . #'(bt_span_all)))
+      (set ($ s high) k)
+      (bt_span_rows idx (aof s) user rcb)))
 
   (func bt_cursor_greater_than ((BTreeIndex * idx) (int64_t k) (void * user)
-                                (func rcb ((void * c) (Pointer * p)) (out bool))) (out void)
+                             (func rcb ((void * c) (Pointer * p)) (out bool))) (out void)
     ;; this transaction's own queued entries reach the tree first
     (idx_pending_apply)
     (if (== (-> idx root_address) LOG_ROOT)
         (block
           (log_cursor (log_of idx) LOG_GT k user rcb)
           (return)))
-    (let ((BTEmit em))
-      (set ($ em idx) idx)
-      (set ($ em user) user)
-      (set ($ em rcb) rcb)
-      (set ($ em dcb) bt_no_deps)
-      (set ($ em cont) 1)
-      ;; a read, so it asks for the shared side -- see bt_cursor_equal
-      (if (== 1 (reader_eligible (-> idx m))) (set tl_want_shared 1))
-      (letin* ((statement (Statement (-> idx m)))
-               (streams (Streams (-> idx m))))
-        (if (> (-> idx root_address) -1)
-            (block (bt_greater_rec idx (-> idx root_address) k 0 (aof em))
-                   (cast void 0)))
-        (cast void 0))))
+    (let ((BTSpan s . #'(bt_span_all)))
+      (set ($ s low) k ($ s low_in) 0)
+      (bt_span_rows idx (aof s) user rcb)))
 
   (func bt_cursor_greater_than_equal ((BTreeIndex * idx) (int64_t k) (void * user)
-                                      (func rcb ((void * c) (Pointer * p)) (out bool))) (out void)
+                             (func rcb ((void * c) (Pointer * p)) (out bool))) (out void)
     ;; this transaction's own queued entries reach the tree first
     (idx_pending_apply)
     (if (== (-> idx root_address) LOG_ROOT)
         (block
           (log_cursor (log_of idx) LOG_GE k user rcb)
           (return)))
-    (let ((BTEmit em))
-      (set ($ em idx) idx)
-      (set ($ em user) user)
-      (set ($ em rcb) rcb)
-      (set ($ em dcb) bt_no_deps)
-      (set ($ em cont) 1)
-      ;; a read, so it asks for the shared side -- see bt_cursor_equal
-      (if (== 1 (reader_eligible (-> idx m))) (set tl_want_shared 1))
-      (letin* ((statement (Statement (-> idx m)))
-               (streams (Streams (-> idx m))))
-        (if (> (-> idx root_address) -1)
-            (block (bt_greater_rec idx (-> idx root_address) k 1 (aof em))
-                   (cast void 0)))
-        (cast void 0))))
+    (let ((BTSpan s . #'(bt_span_all)))
+      (set ($ s low) k)
+      (bt_span_rows idx (aof s) user rcb)))
 
   ;; ---- the composite walks over the whole level stack ----------------
 
@@ -7338,6 +7482,7 @@
       (letin* ((streams (Streams (-> idx m))))
         ;; values only, the keys stay -- forgotten anyway, it is cheap
         (bt_tail_forget idx -1)
+        (set (-> m chain_frees) (+ (-> m chain_frees) 1))
         (bt_unlink_dead idx)
         (cast void 0)))
     (let ((size_t freed . #'(truncate_key m (-> idx hash_key))))
@@ -7403,15 +7548,19 @@
         (drop_key_pages m (-> idx hash_key))
         (if (> (-> idx levels) 1)
             (drop_key_pages m (-> idx dep_hash_key)))
+        ;; the root with its pages, in one hold (1.0.11): a walk that took
+        ;; the guard between the two went down into what was no node any more
+        (set (-> m tree_shapes) (+ (-> m tree_shapes) 1))
+        (set (-> m chain_frees) (+ (-> m chain_frees) 1))
+        (set (-> idx root_address) -1)
+        ;; the reset root has to outlive the process, or the next attach
+        ;; would follow the catalogue into pages that are __FREE__ now
+        (if (and (== (-> idx is_dependent) 0)
+                 (!= ($ (-> idx record_pointer) hash_key) nil))
+            (bt_update_record idx))
         ((-> (-> m hexmap_io) flush))
         ((-> (-> m data_io) flush))
-        (cast void 0)))
-    (set (-> idx root_address) -1)
-    ;; the reset root has to outlive the process, or the next attach
-    ;; would follow the catalogue into pages that are __FREE__ now
-    (if (and (== (-> idx is_dependent) 0)
-             (!= ($ (-> idx record_pointer) hash_key) nil))
-        (bt_update_record idx)))
+        (cast void 0))))
 
   ;; ==================================================================
   ;; THE LOG INDEX, built (the design is with the tree's deferred
@@ -9432,6 +9581,9 @@
             (if (== trees 1)
                 (block
                   (set g_index_swaps (+ g_index_swaps 1))
+                  ;; and a walk goes on in the new trees: what its own
+                  ;; transaction does to a row from here on is said there
+                  (set (-> m tree_shapes) (+ (-> m tree_shapes) 1))
                   (for ((size_t i . 0)) (< i n) ((++ i))
                     (let ((TruncIndex * x . #'(nth i (-> t idxs)))
                           (BTreeIndex * idx . #'(-> x idx)))

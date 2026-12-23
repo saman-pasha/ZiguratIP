@@ -862,9 +862,9 @@ static void crowd () {
             if (equal(&C, k % 10, k) != 1) say("composite lost " + std::to_string(k));
             reads += 3;
           }
-          // (no range read here: paused in its callback beside a writer that
-          // splits the node it stands in, one ends early, vacuum or none --
-          // doc/concurrency.md, "What is still true and worth knowing")
+          // a range as well, beside the writers that split its nodes (1.0.11)
+          long whole = 0; bt_cursor_less_than(&U, 100, &whole, count_cb);
+          if (whole != 100) say("a range of the unique index holds " + std::to_string(whole) + " of 100");
           long n = equal(&G, 4); if (n < 10) say("plain holds " + std::to_string(n) + " of 10");
         } catch (const std::exception& e) { say(std::string("a reader threw: ") + e.what()); }
         commit_transaction(g_m);

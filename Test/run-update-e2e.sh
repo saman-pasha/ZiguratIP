@@ -26,8 +26,8 @@ fi
 export DYLD_LIBRARY_PATH="$HOME_DIR/lib:$DYLD_LIBRARY_PATH"
 export LD_LIBRARY_PATH="$HOME_DIR/lib:$LD_LIBRARY_PATH"
 
-ZPORT=2166
-HPORT=2196
+ZPORT=${ZPORT:-2166}
+HPORT=${HPORT:-2196}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/ziguratip-update.XXXXXX")
 PROBE="$WORK/update-probe"
 SERVER_PID=
@@ -64,20 +64,29 @@ if ! (cd "$WORK" && "$HOME_DIR/bin/parsi" "$HERE/rpc/update.parsi") > "$WORK/par
   exit 1
 fi
 
-sed -e "s/^	PORT: 2160/	PORT: $ZPORT/" -e "s/^	PORT: 2190/	PORT: $HPORT/" \
-    "$HOME_DIR/etc/ziguratip.conf" > "$WORK/ziguratip.conf"
-"$HOME_DIR/bin/ziguratip" --config="$WORK/ziguratip.conf" > "$WORK/server.log" 2>&1 < /dev/null &
-SERVER_PID=$!
-if ! "$PROBE" up $ZPORT 20; then
-  echo "the server did not come up:" >&2
-  tail -20 "$WORK/server.log" >&2
-  exit 1
-fi
-
+# serve LEVEL CHECKS: a server whose configured level is LEVEL, over an empty
+# store, asked CHECKS of the probe's
 STATUS=0
-"$PROBE" work $ZPORT > "$WORK/work.txt" 2>&1 || STATUS=1
-sed 's/^/  /' "$WORK/work.txt"
-kill -0 "$SERVER_PID" 2>/dev/null || { echo "  FAIL the server is gone"; STATUS=1; }
+serve() {
+  rm -rf "$WORK/home/data"; mkdir "$WORK/home/data"
+  sed -e "s/^	PORT: 2160/	PORT: $ZPORT/" -e "s/^	PORT: 2190/	PORT: $HPORT/" \
+      -e "s/^	ISOLATION_LEVEL: .*/	ISOLATION_LEVEL: $1/" \
+      "$HOME_DIR/etc/ziguratip.conf" > "$WORK/ziguratip.conf"
+  "$HOME_DIR/bin/ziguratip" --config="$WORK/ziguratip.conf" > "$WORK/server.log" 2>&1 < /dev/null &
+  SERVER_PID=$!
+  if ! "$PROBE" up $ZPORT 20; then
+    echo "the server did not come up:" >&2
+    tail -20 "$WORK/server.log" >&2
+    exit 1
+  fi
+  "$PROBE" "$2" $ZPORT > "$WORK/$2.txt" 2>&1 || STATUS=1
+  sed 's/^/  /' "$WORK/$2.txt"
+  kill -0 "$SERVER_PID" 2>/dev/null || { echo "  FAIL the server is gone"; STATUS=1; }
+  stop_server
+}
+serve READ-COMMITTED work
+echo "  -- a server whose level is SERIALIZABLE"
+serve SERIALIZABLE turns
 
 echo
 if [ "$STATUS" -eq 0 ]; then echo "two clients and one row: PASS"; else echo "two clients and one row: FAILED"; fi

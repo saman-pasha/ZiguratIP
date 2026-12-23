@@ -3,6 +3,7 @@
 //
 //   update-probe up PORT SECONDS     whether something answers there, in time
 //   update-probe work PORT           every check; 1 if one fails
+//   update-probe turns PORT          those of a server whose level is SERIALIZABLE
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -32,6 +33,27 @@ static std::string next_job (Connector& c, int w) { return answer(c, String(""),
 template <typename... A> static long once (const char* name, const A&... a) { Connector c; c.open("127.0.0.1", port, true, 30); const long r = call(c, name, a...); c.commit(); return r; }
 static std::string name_of (long i) { return "counter " + std::to_string(i); }
 static void crowd (int n, const std::function<void (int)>& f) { std::vector<std::thread> ts; for (int w = 0; w < n; w++) ts.emplace_back(f, w); for (auto& t : ts) t.join(); }
+
+// a server whose configured level is SERIALIZABLE: one transaction at a time,
+// and a client that has committed, or has not begun, is no transaction
+static int turns () {
+  once("updatetest::put", 1L, name_of(1), 1L); long want = 1000000;
+  { Connector idle, a, b; idle.open("127.0.0.1", port, true, 30);   // here, and nothing asked of it
+    a.open("127.0.0.1", port, true, 30); b.open("127.0.0.1", port, true, 30); long threw = 0; const auto t0 = std::chrono::steady_clock::now();
+    try { for (int i = 0; i < 5; i++) { call(a, "updatetest::add", 1L, 0L, 1L, name_of(1), 1L); a.commit(); call(b, "updatetest::add", 1L, 0L, 1L, name_of(1), 1L); b.commit(); want += 2; } }
+    catch (const std::exception& e) { threw++; std::cout << "     threw: " << e.what() << std::endl; }
+    check("two connections that stay, turn about, and one that says nothing: none refused", threw, 0);
+    check("     nor kept waiting", std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count() < 5, 1); }
+  { Connector a; a.open("127.0.0.1", port, true, 30); long threw = 0; std::atomic<bool> through(false), early(false);
+    try { call(a, "updatetest::add", 1L, 0L, 1L, name_of(1), 1L); } catch (const std::exception& e) { threw++; std::cout << "     threw: " << e.what() << std::endl; }
+    std::thread b([&] { try { once("updatetest::put", 2L, name_of(2), 2L); through = true; } catch (const std::exception& e) { std::cout << "     threw: " << e.what() << std::endl; } });
+    usleep(400000); early = (bool)through; a.commit(); b.join(); want += 1;
+    check("one is in the middle of its transaction: another's waits for it", threw * 10 + early, 0); check("     and then goes", through, 1); }
+  { std::atomic<long> threw(0); crowd(6, [&] (int) { try { for (int k = 0; k < 2; k++) { Connector c; c.open("127.0.0.1", port, true, 60); for (int i = 0; i < 5; i++) { call(c, "updatetest::add", 1L, 0L, 1L, name_of(1), 1L); c.commit(); } } } catch (const std::exception& e) { threw++; std::cout << "     threw: " << e.what() << std::endl; } });
+    want += 60; check("six clients, twelve connections, sixty times: none refused", threw, 0);
+    Connector c; c.open("127.0.0.1", port, true, 30); check("     and the rows are two, and add up", call(c, "updatetest::total"), want + 1000000); }
+  return failures ? 1 : 0;
+}
 
 static int work () {
   static const char* const LEVEL[5] = { "READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ", "SNAPSHOT", "SERIALIZABLE" };
@@ -104,6 +126,6 @@ int main (int argc, char** argv) {
     do { try { Connector c; c.open("127.0.0.1", port, true, 2); return 0; } catch (...) {} usleep(50000); } while (std::chrono::steady_clock::now() < until);
     return 1;
   }
-  if (what == "work") { try { return work(); } catch (const std::exception& e) { std::cout << "FAIL threw: " << e.what() << std::endl; return 1; } }
-  std::cerr << "usage: update-probe up PORT SECONDS | work PORT" << std::endl; return 2;
+  if (what == "work" || what == "turns") { try { return what == "work" ? work() : turns(); } catch (const std::exception& e) { std::cout << "FAIL threw: " << e.what() << std::endl; return 1; } }
+  std::cerr << "usage: update-probe up PORT SECONDS | work PORT | turns PORT" << std::endl; return 2;
 }

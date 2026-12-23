@@ -115,17 +115,9 @@ static long ask(Caller& c, const std::string& name)
 }
 static long ask(const std::string& name) { Caller c; return ask(c, name); }
 
-// whether an `ask' made BESIDE WRITERS holds: its scan, its plain index and its
-// composite one agree. The count by the unique index is a range read through a
-// tree, and one of those may miss rows while a writer splits a node under it
-// (MVCCS-cicili/README.md, "Not fixed"); every ask with nobody writing is held
-// to all four
-static bool agreed(long n)
-{
-  if (n >= 0) return true;
-  const long all = -n, base = 40000;
-  return all / base / base / base == all / base % base && all / base % base == all % base;
-}
+// whether an `ask' holds: its scan and its three indexes said one number. Asked
+// beside writers too: a range read through a tree is whole since 1.0.11
+static bool agreed(long n) { return n >= 0; }
 
 // whether ANSWER is whole: its headers, and as many bytes after them as they
 // say. Zeytun keeps the connection open, so its end is no sign

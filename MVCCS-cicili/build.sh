@@ -261,6 +261,18 @@ STORE_MAP=1 LD_LIBRARY_PATH="$LIBDIR" "$HERE/update_check"
 STORE_MAP=1 MVCCS_LOG_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/update_check"
 MVCCS_LOG_INDEX=0 MVCCS_DEFER_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/update_check"
 
+# A RANGE READ WHILE THE TREE UNDER IT CHANGES (mvccs-lib.cicili, "A WALK AND
+# THE SPLIT UNDER IT"): another session's inserts and the walk's own, an UPDATE
+# that moves its own key, a TRUNCATE, a rolled back insert and a dropped index in
+# the moment a cursor has given the store back. Each row once, and none that the
+# statement made. The same three ways as above.
+"$CXX" -O3 -std=c++17 "$HERE/range-check.cpp" -o "$HERE/range_check" \
+  -I"$HERE" -I"$INCDIR" \
+  -L"$LIBDIR" -lMVCCS -lCore -lStreamIO -lpthread -Wl,-rpath,"$LIBDIR"
+STORE_MAP=1 LD_LIBRARY_PATH="$LIBDIR" "$HERE/range_check"
+STORE_MAP=1 MVCCS_LOG_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/range_check"
+MVCCS_LOG_INDEX=0 MVCCS_DEFER_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/range_check"
+
 # A WRITER KILLED AT EVERY WRITE IT MAKES, and what the next process finds
 # (mvccs-lib.cicili: dump_control, record_begin, "A WRITER CUT IN THE MIDDLE
 # OF A TREE"): the table as it was or as it is, every index holding its rows.
