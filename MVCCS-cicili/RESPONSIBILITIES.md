@@ -221,6 +221,7 @@ chunk by chunk, handing the streams back around each callback.
   middle of one of that table's trees: the open reports it (`memory_cut`),
   and whoever knows the table rebuilds its indexes from its rows
   (`<TABLE>_mend`, or `tables_mend` for the compiled objects of a server).
+  So it does where the catalogue has an index twice (`indices_twice`).
 
 ### TRUNCATE — the one reclaimer
 `truncate<T>()` is `truncate_table`: under one exclusive hold, read every

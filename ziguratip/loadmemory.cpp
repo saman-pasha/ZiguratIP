@@ -274,12 +274,16 @@ void load_memory(const Configuration &conf)
     (Globals::reset_mode() ? std::ios::trunc : (std::ios_base::openmode)0);
 
   if (mapped) {
+    // (refused for want of address space, or of disk for what the file has no
+    // blocks under: errno says which)
+    errno = 0;
     memory_hexmap_map.open(hexmap_path, store_mode);
-    memory_data_map.open(data_path, store_mode);
     if (!memory_hexmap_map.good())
-      throw ZiguratIPException("invalid hexmap file");
+      throw ZiguratIPException("invalid hexmap file" + (errno != 0 ? std::string(": ") + std::strerror(errno) : std::string()));
+    errno = 0;
+    memory_data_map.open(data_path, store_mode);
     if (!memory_data_map.good())
-      throw ZiguratIPException("invalid data file");
+      throw ZiguratIPException("invalid data file" + (errno != 0 ? std::string(": ") + std::strerror(errno) : std::string()));
     memory_hexmap_stream = &memory_hexmap_map;
     memory_data_stream = &memory_data_map;
   } else {

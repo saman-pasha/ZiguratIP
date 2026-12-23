@@ -117,7 +117,9 @@ namespace Zigurat
 
     // in: read only. out: read and write, the file created if missing.
     // trunc: emptied first. Null when the file cannot be opened or mapped,
-    // with errno saying why (ENOMEM where the address space was refused).
+    // with errno saying why (ENOMEM where the address space was refused; ENOSPC
+    // where a file to be written has holes and the disk no blocks for them,
+    // 1.2.3).
     mapbuf* open(const std::string& path, std::ios_base::openmode mode);
     mapbuf* close() override;
     bool is_open() const override { return this->_fd >= 0; }

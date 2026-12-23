@@ -96,6 +96,19 @@ namespace Zigurat
       return nullptr;
     }
 
+#if defined(__linux__)
+    // A LENGTH IS NO PROMISE OF BLOCKS (1.2.3): a writer that was killed has
+    // grown its file up to a chunk past what it wrote, and a copy may have been
+    // made sparse. A write into such a hole on a full disk is the end of the
+    // process, and one refused in its place would leave a tree half written. So
+    // a writer has the blocks of the whole file before it begins, or none begins
+    if (out && (std::streamsize)st.st_blocks * 512 < (std::streamsize)st.st_size && !take_blocks(fd, 0, (std::streamsize)st.st_size)) {
+      const int e = errno;
+      ::close(fd);
+      errno = e;
+      return nullptr;
+    }
+#endif
     this->_fd = fd;
     this->_writable = out;
     this->_size = (std::streamsize)st.st_size;

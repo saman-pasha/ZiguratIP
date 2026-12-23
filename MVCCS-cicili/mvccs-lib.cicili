@@ -1201,7 +1201,10 @@
     ;; the store's clock: the record that keeps it, by where its data is, 0
     ;; for none, and what it says -- see transaction_spent
     (member int64_t clock_at)
-    (member int64_t clock_kept))
+    (member int64_t clock_kept)
+    ;; how many indexes the open found the store to have twice -- see
+    ;; bt_select_record
+    (member int64_t twice))
 
   ;; the cache's hooks into the memory tier, defined with the tree below
   (decl) (func bt_cache_new () (out void *))
@@ -2181,6 +2184,12 @@
     (free_hexmap m (+ (addr_hexmap address) PAGEFILE_CONTROL_COUNT)
                  (- (-> m hbpp) PAGEFILE_CONTROL_COUNT)))
 
+  ;; whether the page at ADDRESS can be written, in both files; errno says why not
+  (func page_room ((Memory * m) (int64_t address)) (out bool)
+    (set errno 0)
+    (return (and ((-> (-> m data_io) make_room) (+ address (-> m page_size)))
+                 ((-> (-> m hexmap_io) make_room) (+ (addr_hexmap address) (-> m hbpp))))))
+
   ;; a page for KEY: a __FREE__ page rekeyed, or a fresh one appended.
   ;; DIVERGENCE (a fix): the original inserted the reused page into the
   ;; page list under a second entry and left the __FREE__ entry behind;
@@ -2211,9 +2220,8 @@
       ;; row at ordinal 33 does not read as a clause'). Asked first of both
       ;; files, for the whole page, the room is made or nothing changes, and
       ;; -1 fails the allocation before anything names the page (allocate).
-      (if (or (not ((-> (-> m data_io) make_room) (+ start (-> m page_size))))
-              (not ((-> (-> m hexmap_io) make_room) (+ (addr_hexmap start) (-> m hbpp)))))
-          (return -1))
+      ;; ERRNO SAYS WHAT REFUSED IT, the address space or the disk (1.2.3)
+      (if (not (page_room m start)) (return -1))
       (allocate_page m key start)
       (page_list_insert m key start)
       (set (-> m page_count) (+ (-> m page_count) 1))
@@ -2284,11 +2292,14 @@
         ;; as a refused open names it
         (if (< start 0)
             (let ((char why [256])
+                  (int e . errno)
                   (size_t limit . #'(Zigurat::mapbuf::address_space_limit)))
-              (if (!= limit 0)
-                  (snprintf why 256 "the store's files could not grow: the address space for their mapping was refused, under an address-space limit of %lld MB (ulimit -v)"
-                            (cast llong (/ limit 1048576)))
-                  (snprintf why 256 "%s" "the store's files could not grow: the address space for their mapping was refused"))
+              (if (and (!= e 0) (!= e ENOMEM))
+                  (snprintf why 256 "the store's files could not grow: %s" (strerror e))
+                (if (!= limit 0)
+                    (snprintf why 256 "the store's files could not grow: the address space for their mapping was refused, under an address-space limit of %lld MB (ulimit -v)"
+                              (cast llong (/ limit 1048576)))
+                  (snprintf why 256 "%s" "the store's files could not grow: the address space for their mapping was refused")))
               (throw* (MemoryException why))))
         (free_list_insert m key_interned
                           (+ start (+ PAGEFILE_CONTROL_SIZE actual_size))
@@ -4799,6 +4810,17 @@
       ((-> hexmap_io clear))
       (return content)))
 
+  (func page_room_or_refuse ((Memory * m) (int64_t address)) (out void)
+    (if (not (page_room m address))
+        (let ((char why [256])
+              (int e . errno))
+          (snprintf why 256 "the store's files could not be made whole: %s"
+                    (? (== e 0) "no room for their last pages" (strerror e)))
+          (throw* (MemoryException why)))))
+
+  ;; whether an index is there twice, with the tree below
+  (decl) (func indices_twice ((Memory * m)) (out void))
+
   ;; the constructor's work -- Memory(hexmap, data, page_size)
   (func memory_open ((Memory * m) (binarystream * hexmap_io) (binarystream * data_io)
                      (int64_t page_size)) (out void)
@@ -4841,6 +4863,7 @@
     (set (-> m cut) 0)
     (set (-> m cut_tables) nil)
     (set (-> m cut_marks) nil)
+    (set (-> m twice) 0)
     (set (nth 0 (-> m rd_hex_path)) (cast char 0))
     (set (nth 0 (-> m rd_data_path)) (cast char 0))
     ;; writer-preferring where the platform offers it: eight pollers
@@ -4874,6 +4897,7 @@
       (let ((int64_t ragged . #'(% datalen page_size)))
         (if (> ragged 0)
             (block
+              (page_room_or_refuse m (* (-> m page_count) page_size))
               ((-> data_io seekp) 0 std::ios::end)
               ((-> data_io fill_n) (cast size_t (- page_size ragged)) (cast char 0))
               ((-> data_io flush))
@@ -4911,6 +4935,10 @@
               (warn! (fprintf stderr "mvccs[t%04zx] open: refreeing %lld page(s) the hexmap does not cover\n"
                               (bitand (cast size_t (pthread_self)) 65535)
                               (cast llong (- (-> m page_count) covered))))
+              ;; ROOM FOR THEM FIRST, or the store is not opened and says why
+              ;; (1.2.3): on a full disk with no journal the first write into
+              ;; what a killed writer had grown was a bus error, at every open
+              (page_room_or_refuse m (* (- (-> m page_count) 1) page_size))
               (while (< p (-> m page_count))
                 (allocate_page m FREE_HASHKEY (* p page_size))
                 (set p (+ p 1)))
@@ -4918,6 +4946,7 @@
               ((-> data_io flush))))))
 
     (memory_initialize m)
+    (indices_twice m)
     (begin_transaction m))
 
 
@@ -5512,8 +5541,8 @@
         (kept_walk (-> idx m) INDICES_HASHKEY (cast (void *) (aof sc)) bt_select_cb)
         ;; THE STORE HAS IT TWICE, by a clock set back under an earlier release
         ;; (kept_walk): the rows are some in the one tree and some in the
-        ;; other. One stays, and it is as if it were met for the first time:
-        ;; whoever attaches it builds it from the rows
+        ;; other. One stays, and every index of the store is built from the
+        ;; rows again, which the open has said already (indices_twice)
         (while (> ($ sc found) 1)
           (block
             (free_pointer (-> idx m) (aof ($ sc twice)))
@@ -9570,7 +9599,11 @@
   ;; version that was freed was born before its place was given away, and so
   ;; before the stranger (fork_child). That rests on stamps that never go back,
   ;; and since 1.2.1 they do not, whatever the machine's clock does
-  ;; (clock_raise).
+  ;; (clock_raise). THE STAMPS OF AN EARLIER RELEASE DID, and there a row put in
+  ;; the place looks older than one that named whoever had it before. So a
+  ;; meeting is weighed before anything rests on it (forks_weigh, 1.2.3): was
+  ;; the second road's row there while the old version still stood, and have the
+  ;; two a UNIQUE key in common.
   ;;
   ;; THE PROOF IS KEPT. The version where the roads meet is freed by no TRUNCATE
   ;; while two of its rows live; each is made to name it directly, so the
@@ -9612,6 +9645,7 @@
     (member int64_t row)               ;; its place among the rows, -1
     (member int64_t up)                ;; the version it was made from, -1
     (member int64_t owner)             ;; the live row that came by first, -1
+    (member int late)                  ;; born when the one it names had ended
     (member int fork))
   (@define (code "truncversions_t std::vector<TruncVersion>"))
 
@@ -9621,7 +9655,14 @@
     (member int64_t count)
     (member int64_t chain)             ;; the last key it was met under (bulk_chain)
     (member int whole)                 ;; a version between may still be read
-    (member int held))
+    (member int held)
+    (member int marked)                ;; the top names one of the rows (forks_keep)
+    (member int late)                  ;; a road that nothing but the address says
+    (member int64_t entry)             ;; the first one's entry in the index at hand
+    (member int apart)                 ;; and another's is not under its key
+    (member int keyed)                 ;; they have entries in a UNIQUE index
+    (member int tied)                  ;; and one key there
+    (member int doubt))                ;; it may be one row, and may be several
   (@define (code "truncforks_t std::vector<TruncFork>"))
   (@define (code "truncrows_t std::vector<TruncRow>"))
 
@@ -9732,6 +9773,7 @@
       (set ($ v row) -1)
       (set ($ v up) -1)
       (set ($ v owner) -1)
+      (set ($ v late) 0)
       (set ($ v fork) -1)
       (($ (-> t versions) push_back) v)))
 
@@ -9760,13 +9802,18 @@
 
   ;; whether C, which names OLD's address, was made from OLD and not from
   ;; whoever had the place before it: that one was freed after C was born.
-  ;; (No later than when is not asked: a row whose road was shortened was born
-  ;; long after OLD ended)
-  (func fork_child ((const TruncVersion * c) (const TruncVersion * old)) (out bool)
-    (if (!= (-> old live) 0) (return #f))
-    (if (!= (-> old created) 0)
-        (return (> (version_birth c) (-> old created))))
-    (return (>= (version_birth c) (-> old ended))))
+  ;; 2 WHERE C WAS BORN AFTER OLD HAD ENDED. The commit that gives a version
+  ;; birth ends the one it was made from, and where two sessions made theirs
+  ;; from one version, the later commit's stamp stands in it. So C has had its
+  ;; road shortened (forks_keep), or it is a stranger that a clock set back has
+  ;; put there
+  (func fork_child ((const TruncVersion * c) (const TruncVersion * old)) (out int)
+    (let ((int64_t birth . #'(version_birth c)))
+      (if (!= (-> old live) 0) (return 0))
+      (if (!= (-> old created) 0)
+          (block (if (<= birth (-> old created)) (return 0)))
+        (if (< birth (-> old ended)) (return 0)))
+      (return (? (<= birth (-> old ended)) 1 2))))
 
   ;; whether the version at ADDRESS is on the road from A to TOP
   (func fork_passes ((const TruncVersion * vs) (int64_t a) (int64_t top) (int64_t address)) (out bool)
@@ -9805,10 +9852,13 @@
               (bool walking . #t))
           (while walking
             (set walking #f)
-            (let ((int64_t p . #'(trunc_version_at vs n ($ (nth c vs) from))))
-              (if (and (>= p 0) (fork_child (aof (nth c vs)) (aof (nth p vs))))
+            (let ((int64_t p . #'(trunc_version_at vs n ($ (nth c vs) from)))
+                  (int kin . 0))
+              (if (>= p 0) (set kin (fork_child (aof (nth c vs)) (aof (nth p vs)))))
+              (if (!= kin 0)
                   (block
                     (set ($ (nth c vs) up) p)
+                    (set ($ (nth c vs) late) (? (== kin 2) 1 0))
                     (if (< ($ (nth p vs) owner) 0)
                         (block
                           (set ($ (nth p vs) owner) row)
@@ -9823,6 +9873,13 @@
                               (set ($ f chain) 0)
                               (set ($ f whole) 0)
                               (set ($ f held) ($ (nth other vs) held))
+                              (set ($ f marked) 0)
+                              (set ($ f late) 0)
+                              (set ($ f entry) -1)
+                              (set ($ f apart) 0)
+                              (set ($ f keyed) 0)
+                              (set ($ f tied) 0)
+                              (set ($ f doubt) 0)
                               (set ($ (nth other vs) fork) (cast int (($ (-> t forks) size))))
                               (($ (-> t forks) push_back) f)))
                         (let ((int at . #'($ (nth other vs) fork))
@@ -9844,6 +9901,78 @@
                                 (fork_later vs (-> f keep) (cast int64_t i) (-> f top)))))
           (if (>= ($ (nth i vs) row) 0)
               (set ($ (nth ($ (nth i vs) row) rows) fork) ($ (nth i vs) fork)))))))
+
+  ;; WHAT SAYS THAT A FORK'S ROWS ARE ONE ROW, before anything rests on it
+  ;; (1.2.3). A key of a UNIQUE index that all of them have says it: two rows
+  ;; that are two have none in common. Where the table has such an index and
+  ;; they have not one key there, the stamps speak for it and the keys against:
+  ;; two sessions may have given one row two names, and a clock set back may have
+  ;; put a stranger there while the old version stood. And where the table has
+  ;; none the stamps say it alone, if they do: a road that only the address says
+  ;; is nothing, unless the version where the roads meet names one of the rows,
+  ;; which this engine has it do when it shortens them.
+  ;;
+  ;; WHAT IS IN DOUBT IS TOLD AND NEVER DELETED, and keeps its proof such as it
+  ;; is. Two rows that share no key and are said to be one by an address alone
+  ;; are two rows, and nothing is said. Through 1.2.2 the address and a birth
+  ;; later than the old version's made a fork: a store whose clock had been an
+  ;; hour ahead had 40 rows with keys of their own taken for others', and lost
+  ;; them to the settling its own warning recommends
+  (func forks_weigh ((Truncation * t)) (out void)
+    (let ((TruncVersion * vs . #'(($ (-> t versions) data)))
+          (TruncFork * forks . #'(($ (-> t forks) data)))
+          (TruncRow * rows . #'(($ (-> t rows) data)))
+          (size_t n . #'(($ (-> t versions) size)))
+          (size_t fn . #'(($ (-> t forks) size))))
+      (for ((size_t i . 0)) (< i n) ((++ i))
+        (if (< ($ (nth i vs) fork) 0) continue)
+        (let ((TruncFork * f . #'(+ forks ($ (nth i vs) fork))))
+          (if (fork_passes vs (cast int64_t i) (-> f top) ($ (nth (-> f top) vs) from))
+              (set (-> f marked) 1))))
+      (for ((size_t i . 0)) (< i n) ((++ i))
+        (if (< ($ (nth i vs) fork) 0) continue)
+        (let ((TruncFork * f . #'(+ forks ($ (nth i vs) fork)))
+              (int64_t c . #'(cast int64_t i)))
+          (while (and (>= c 0) (!= c (-> f top)))
+            (if (and (!= ($ (nth c vs) late) 0)
+                     (or (== (-> f marked) 0) (!= ($ (nth c vs) up) (-> f top))))
+                (set (-> f late) 1))
+            (set c ($ (nth c vs) up)))))
+      (for ((size_t k . 0)) (< k (($ (-> t idxs) size))) ((++ k))
+        (let ((TruncIndex * x . #'(nth k (-> t idxs)))
+              (int64_t levels . 1))
+          (if (== (-> (-> x idx) is_unique) 0) continue)
+          (set levels (-> (-> x idx) levels))
+          (for ((size_t i . 0)) (< i fn) ((++ i))
+            (set ($ (nth i forks) entry) -1)
+            (set ($ (nth i forks) apart) 0))
+          (for ((size_t e . 0)) (< e (($ (-> x rows) size))) ((++ e))
+            (let ((int at . #'($ (nth (nth e (-> x rows)) rows) fork)))
+              (if (< at 0) continue)
+              (let ((TruncFork * f . #'(+ forks at)))
+                (if (< (-> f entry) 0)
+                    (set (-> f entry) (cast int64_t e))
+                  (for ((int64_t l . 0)) (< l levels) ((++ l))
+                    (if (!= (nth (+ (* (cast int64_t e) levels) l) (-> x keys))
+                            (nth (+ (* (-> f entry) levels) l) (-> x keys)))
+                        (set (-> f apart) 1)))))))
+          (for ((size_t i . 0)) (< i fn) ((++ i))
+            (if (< ($ (nth i forks) entry) 0) continue)
+            (set ($ (nth i forks) keyed) 1)
+            (if (== ($ (nth i forks) apart) 0) (set ($ (nth i forks) tied) 1)))))
+      (for ((size_t i . 0)) (< i fn) ((++ i))
+        (let ((TruncFork * f . #'(+ forks i)))
+          (if (!= (-> f tied) 0) continue)
+          (if (and (!= (-> f keyed) 0) (!= (-> f late) 0))
+              (set (-> f count) 0)
+            (if (or (!= (-> f keyed) 0) (!= (-> f late) 0))
+                (set (-> f doubt) 1)))))
+      (for ((size_t i . 0)) (< i n) ((++ i))
+        (if (< ($ (nth i vs) fork) 0) continue)
+        (if (> ($ (nth ($ (nth i vs) fork) forks) count) 0) continue)
+        (set ($ (nth i vs) fork) -1)
+        (if (>= ($ (nth i vs) row) 0)
+            (set ($ (nth ($ (nth i vs) row) rows) fork) -1)))))
 
   ;; version V is not among those to be freed
   (func fork_spare ((Truncation * t) (int64_t v)) (out void)
@@ -9873,13 +10002,17 @@
               (set c ($ (nth c vs) up))))))
       (for ((size_t i . 0)) (< i (($ (-> t forks) size))) ((++ i))
         (let ((TruncFork * f . #'(+ forks i))
-              (int64_t before . -1))
+              (int64_t before . -1)
+              (int64_t to . -1))
+          (if (== (-> f count) 0) continue)
           (set before ($ (nth (-> f top) vs) up))
           (if (and (>= before 0) (< ($ (nth before vs) dead) 0)) (set (-> f whole) 1))
-          (if (and (== (-> f whole) 0)
-                   (!= ($ (nth (-> f top) vs) from) ($ (nth (-> f keep) vs) address)))
+          ;; (one that nothing but an address says gets no mark, which would be
+          ;; its proof from then on, and no name that could come to look like it)
+          (if (== (-> f late) 0) (set to ($ (nth (-> f keep) vs) address)))
+          (if (and (== (-> f whole) 0) (!= ($ (nth (-> f top) vs) from) to))
               ;; before the first of the rows forgets its road
-              (let ((int64_t to . #'($ (nth (-> f keep) vs) address)))
+              (block
                 (stream_put (-> (-> t m) data_io) (+ ($ (nth (-> f top) vs) address) 24)
                             (cast (const uint8_t *) (aof to)) 8)))))
       (for ((size_t i . 0)) (< i n) ((++ i))
@@ -9922,6 +10055,7 @@
           (if (< (-> v fork) 0) continue)
           (let ((const TruncFork * f . #'(aof (nth (-> v fork) forks))))
             (if (== (-> f keep) (cast int64_t i)) continue)
+            (if (!= (-> f doubt) 0) continue)
             (if (!= (-> f held) 0)
                 (block
                   (set (-> t left) (+ (-> t left) 1))
@@ -9938,6 +10072,8 @@
   (thread-local) (var int64_t tl_found_versions . 0)
   (thread-local) (var int64_t tl_found_ended . 0)
   (thread-local) (var int64_t tl_found_left . 0)
+  (thread-local) (var int64_t tl_found_doubts . 0)
+  (thread-local) (var int64_t tl_found_doubted . 0)
   (thread-local) (var int64_t tl_found_shared . 0)
   (thread-local) (var char tl_found_by [160])
 
@@ -9946,14 +10082,22 @@
     (set tl_found_versions 0)
     (set tl_found_ended 0)
     (set tl_found_left 0)
+    (set tl_found_doubts 0)
+    (set tl_found_doubted 0)
     (set tl_found_shared 0)
     (set (nth 0 tl_found_by) (cast char 0)))
 
   (func found_note ((const Truncation * t)) (out void)
-    (set tl_found_forks (cast int64_t (($ (-> t forks) size))))
     (let ((const TruncFork * forks . #'(($ (-> t forks) data))))
       (for ((size_t i . 0)) (< i (($ (-> t forks) size))) ((++ i))
-        (set tl_found_versions (+ tl_found_versions ($ (nth i forks) count)))))
+        (if (== ($ (nth i forks) count) 0) continue)
+        (if (!= ($ (nth i forks) doubt) 0)
+            (block
+              (set tl_found_doubts (+ tl_found_doubts 1))
+              (set tl_found_doubted (+ tl_found_doubted ($ (nth i forks) count))))
+          (block
+            (set tl_found_forks (+ tl_found_forks 1))
+            (set tl_found_versions (+ tl_found_versions ($ (nth i forks) count)))))))
     (set tl_found_ended (-> t ended))
     (set tl_found_left (-> t left))
     (for ((size_t i . 0)) (< i (($ (-> t idxs) size))) ((++ i))
@@ -9977,10 +10121,13 @@
                                  (cast llong tl_found_forks) (cast llong tl_found_versions) (cast llong tl_found_ended) (cast llong tl_found_left)))
             (set n (snprintf text cap "%lld row(s) stand in %lld versions, made by a release before 1.0.9 for two sessions that updated one row at once; %lld deleted. engine_settle_forks(1) before a TRUNCATE keeps of each the one committed last"
                              (cast llong tl_found_forks) (cast llong tl_found_versions) (cast llong tl_found_ended))))))
+      (if (and (> tl_found_doubts 0) (< (cast size_t n) cap))
+          (set n (+ n (snprintf (+ text n) (- cap (cast size_t n)) "%s%lld row(s) may stand in %lld versions, or be %lld rows: a release before 1.2.1 left no proof of which, and none is deleted. Compare them"
+                                (? (> n 0) "; " "") (cast llong tl_found_doubts) (cast llong tl_found_doubted) (cast llong tl_found_doubted)))))
       (if (and (> tl_found_shared 0) (< (cast size_t n) cap))
           (snprintf (+ text n) (- cap (cast size_t n)) "%s%lld row(s) have a UNIQUE key another row has too (%s): change or delete one of each"
                     (? (> n 0) "; " "") (cast llong tl_found_shared) tl_found_by))
-      (return (? (or (> tl_found_forks 0) (> tl_found_shared 0)) 1 0))))
+      (return (? (or (> tl_found_forks 0) (or (> tl_found_doubts 0) (> tl_found_shared 0))) 1 0))))
 
   ;; 1: this thread's TRUNCATEs settle the forks they find, until its transaction
   ;; ends or 0 is said; answers what it was
@@ -10447,6 +10594,7 @@
           (if (not (clock_keep m (-> t latest)))
               (trunc_refused))
           (forks_find t)
+          (if (> (($ (-> t forks) size)) 0) (forks_weigh t))
           (let ((size_t n . #'(($ (-> t idxs) size)))
                 (int trees . 0))
             (for ((size_t i . 0)) (< i n) ((++ i))
@@ -10602,6 +10750,62 @@
   ;; the next one the same news. That one no longer knows the tables, and
   ;; every one is meant.
   ;; ==================================================================
+
+  ;; AN INDEX THE STORE HAS TWICE IS ANOTHER THAT IS NOT WHOLE (1.2.3): a clock
+  ;; set back under a release before 1.2.1 made it a second catalogue row and a
+  ;; second tree (kept_walk), and its rows are some in the one and some in the
+  ;; other. The open looks for such a pair, and where there is one every table is
+  ;; meant, as after a cut that is known by its mark alone: whoever opened the
+  ;; store rebuilds, an object compiled before this release with the rest.
+  ;; Through 1.2.2 it was bt_select_record that said it, to whoever attached the
+  ;; index, and a server's compiled objects did not listen: one tree was kept,
+  ;; the other let go, and every lookup missed the rows that were in that one.
+  ;;
+  ;; THE MARK IS WRITTEN BEFORE THE FIRST OF A PAIR IS LET GO: an open killed
+  ;; before it had rebuilt leaves the next one no pair to find
+  (struct IndexIds
+    (member Memory * m)
+    (member logaddrs_t ids))
+
+  (func indices_twice_cb ((void * c) (Pointer * p)) (out bool)
+    (let ((IndexIds * i . #'(cast (IndexIds *) c))
+          (BTRecord rec))
+      (set ($ rec pointer) (cof p))
+      (read_row (-> i m) (cast (BaseTable *) (aof rec)))
+      (($ (-> i ids) push_back) ($ rec catalogue_id))
+      (return #t)))
+
+  (func indices_twice ((Memory * m)) (out void)
+    (letin* ((streams (Streams m)))
+      (let ((IndexIds i)
+            (size_t n . 0))
+        (set ($ i m) m)
+        (kept_walk m INDICES_HASHKEY (cast (void *) (aof i)) indices_twice_cb)
+        (set n (($ ($ i ids) size)))
+        (if (> n 1)
+            (qsort (cast (void *) (($ ($ i ids) data))) n (sizeof int64_t) log_addr_cmp))
+        (for ((size_t k . 1)) (< k n) ((++ k))
+          (if (== (nth k ($ i ids)) (nth (- k 1) ($ i ids)))
+              (set (-> m twice) (+ (-> m twice) 1)))))
+      (if (> (-> m twice) 0)
+          (block
+            (if (== (-> m cut_marks) nil)
+                (let ((Pointer p . #'(allocate m TRANSACTIONS_HASHKEY
+                                               (cast int64_t (+ (sizeof size_t) (sizeof time_t)))))
+                      (int64_t words [2])
+                      (Control control))
+                  (set (nth 0 words) 0)
+                  (set (nth 1 words) CUT_WRITER)
+                  (stream_put (-> m data_io) (ptr_data (aof p)) (cast (const uint8_t *) words) 16)
+                  (control_clear (aof control))
+                  (set ($ control offline_state) ROW_INSERTED)
+                  (record_begin m (aof p) (aof control))
+                  (cut_mark_add (aof (-> m cut_marks)) TRANSACTIONS_HASHKEY ($ p address))))
+            (set (-> m cut) 2)))
+      (cast void 0)))
+
+  ;; how many indexes this open found twice, for whoever says what it rebuilt
+  (func memory_twice ((Memory * m)) (out int64_t) (return (-> m twice)))
 
   ;; whether the open found a writer cut: 0 no, 1 or 2 yes
   (func memory_cut ((Memory * m)) (out int) (return (-> m cut)))
@@ -10865,23 +11069,71 @@
       (set (-> fc found) 1)
       (return #f)))
 
+  ;; every row a sequence has: one, or two that a clock set back made under an
+  ;; earlier release (kept_walk)
+  (struct SeqRows
+    (member Memory * m)
+    (member int64_t step)
+    (member int found)
+    (member SeqRow row)                ;; the first of them
+    (member int64_t best)              ;; the number of the one that went furthest
+    (member DeadList * more))
+
+  (func seq_rows_cb ((void * c) (Pointer * p)) (out bool)
+    (let ((SeqRows * r . #'(cast (SeqRows *) c))
+          (SeqRow its))
+      (set ($ its pointer) (cof p))
+      (read_row (-> r m) (cast (BaseTable *) (aof its)))
+      (if (== (-> r found) 0)
+          (block
+            (set (-> r row) its)
+            (set (-> r best) ($ its current)))
+        (let ((DeadList * d . #'(new* DeadList)))
+          (if (or (and (>= (-> r step) 0) (> ($ its current) (-> r best)))
+                  (and (< (-> r step) 0) (< ($ its current) (-> r best))))
+              (set (-> r best) ($ its current)))
+          (set (-> d ptr) (cof p))
+          (set (-> d next) (-> r more))
+          (set (-> r more) d)))
+      (set (-> r found) (+ (-> r found) 1))
+      (return #t)))
+
   ;; find the row, or create it at FROM -- and say so when there is no
   ;; store at all, which beats the segmentation fault it replaces
   (func seq_initialize ((Sequence * s)) (out void)
     (if (== (-> s m) nil)
         (throw* (SequenceException "sequence has no memory to read")))
-    (let ((SeqFetchCtx fc))
-      (set ($ fc m) (-> s m))
-      (set ($ fc found) 0)
+    (let ((SeqRows r))
+      (set ($ r m) (-> s m))
+      (set ($ r step) (-> s step))
+      (set ($ r found) 0)
+      (set ($ r best) 0)
+      (set ($ r more) nil)
       ;; looked for and made in one hold, as an index's row is: a sequence
       ;; has one row
       (set tl_want_shared 0)
       (letin* ((streams (Streams (-> s m))))
-        (kept_walk (-> s m) (-> s hash_key) (cast (void *) (aof fc)) seq_fetch_cb)
-        (if (== ($ fc found) 0)
+        (kept_walk (-> s m) (-> s hash_key) (cast (void *) (aof r)) seq_rows_cb)
+        (if (== ($ r found) 0)
             (let ((SeqRow row))
               (set ($ row current) (-> s from))
               (offline_insert (-> s m) (-> s hash_key) (cast (BaseTable *) (aof row)))))
+        ;; AND WHERE IT HAS TWO, THE ONE THAT WENT FURTHEST IS RIGHT (1.2.3):
+        ;; every number either gave out is in some row. Through 1.2.2 it was
+        ;; the first in the file's order, which was the one left behind, and
+        ;; numbers that had been drawn and committed were drawn again. Its
+        ;; number first, and then the other goes
+        (if (> ($ r found) 1)
+            (block
+              (if (!= ($ ($ r row) current) ($ r best))
+                  (block
+                    (set ($ ($ r row) current) ($ r best))
+                    (offline_update (-> s m) (cast (BaseTable *) (aof ($ r row))))))
+              (while (!= ($ r more) nil)
+                (let ((DeadList * d . #'($ r more)))
+                  (free_pointer (-> s m) (aof (-> d ptr)))
+                  (set ($ r more) (-> d next))
+                  (delete* d)))))
         (cast void 0)))
     (set (-> s initialized) 1))
 
@@ -10940,14 +11192,20 @@
       (set tl_drawn 1)
       (cast void 0)))
 
+  ;; THE STREAMS' GUARD FIRST, AND THEN THE SEQUENCE'S OWN (1.2.3), in each of
+  ;; the five. A statement that draws a number for a row has the streams in hand
+  ;; already; one that only reads what a sequence stands at had taken its own
+  ;; first and waited for the streams with it, and the two waited for each other
   (func seq_current ((Sequence * s)) (out int64_t)
-    (letin* ((g (MutexGuard (aof (-> s guard)))))
+    (letin* ((streams (Streams (-> s m)))
+             (g (MutexGuard (aof (-> s guard)))))
       (let ((SeqRow row))
         (seq_with_current s (aof row))
         (return ($ row current)))))
 
   (func seq_set_current ((Sequence * s) (int64_t v)) (out void)
-    (letin* ((g (MutexGuard (aof (-> s guard)))))
+    (letin* ((streams (Streams (-> s m)))
+             (g (MutexGuard (aof (-> s guard)))))
       (if (or (< v (-> s from)) (> v (-> s to)))
           (throw* (SequenceException "not in range")))
       (let ((SeqRow row))
@@ -10959,7 +11217,8 @@
   ;; NEXT answers the value it stands on and then advances -- the first
   ;; NEXT of a fresh sequence is FROM, exactly as upstream
   (func seq_next ((Sequence * s)) (out int64_t)
-    (letin* ((g (MutexGuard (aof (-> s guard)))))
+    (letin* ((streams (Streams (-> s m)))
+             (g (MutexGuard (aof (-> s guard)))))
       (let ((SeqRow row))
         (seq_with_current s (aof row))
         (if (> (+ ($ row current) (-> s step)) (-> s to))
@@ -10970,7 +11229,8 @@
           (return answer)))))
 
   (func seq_back ((Sequence * s)) (out int64_t)
-    (letin* ((g (MutexGuard (aof (-> s guard)))))
+    (letin* ((streams (Streams (-> s m)))
+             (g (MutexGuard (aof (-> s guard)))))
       (let ((SeqRow row))
         (seq_with_current s (aof row))
         (if (< (- ($ row current) (-> s step)) (-> s from))
@@ -10981,7 +11241,8 @@
           (return answer)))))
 
   (func seq_reset ((Sequence * s)) (out void)
-    (letin* ((g (MutexGuard (aof (-> s guard)))))
+    (letin* ((streams (Streams (-> s m)))
+             (g (MutexGuard (aof (-> s guard)))))
       (let ((SeqRow row))
         (seq_with_current s (aof row))
         (set ($ row current) (-> s from))

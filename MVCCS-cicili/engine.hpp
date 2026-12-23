@@ -164,7 +164,10 @@ int64_t rebuild_indexes (Memory * m, const uint8_t * table_key,
 // says memory_mended. One that does not has them registered by the compiled
 // objects as they are loaded, and calls tables_mend, which does all of it and
 // answers how many it rebuilt.
+// memory_twice: how many indexes it found the store to have twice, which a clock
+// set back made under a release before 1.2.1 (1.2.3). Every table is meant then
 int memory_cut (Memory * m);
+int64_t memory_twice (Memory * m);
 int table_cut (Memory * m, const uint8_t * table_key);
 void memory_mended (Memory * m);
 void table_register (const uint8_t * table_key, void (*indexes) (void *),

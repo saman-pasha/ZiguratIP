@@ -31,6 +31,16 @@ The source is a suite: `TABLE`, `SEQUENCE`, `PROCEDURE`, `CLASS`, `PAGE`, `TYPE`
 and `ENUM` declarations. A bare statement is not one, and neither is an empty
 string; both come back as an exception rather than a silent success.
 
+## A call that is refused
+
+An exception from a call, a `COMPILE` or a `COMMIT` is the last the server says on that
+connection: it rolls back what was not committed and ends it. From then on every call throws
+`the server has ended the connection: open it again`, and so it does when the server has
+stopped; `ROLLBACK()` does not, since that is done. `CLOSE()` and `OPEN()` begin again.
+
+Through 1.2.2 the connection answered *done* to everything after that, a `COMMIT` too, and
+nothing had been done.
+
 ## AUTO_COMMIT(Bool) RETURNS Void
 
 Sets the connection auto commit option.

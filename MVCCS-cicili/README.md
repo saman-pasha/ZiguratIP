@@ -2511,7 +2511,7 @@ catalogue, a sequence's. With the clock set back since, the row was not born yet
 store made a second one beside it with a tree of its own; the open after the hour had passed
 took the first again, whose tree was empty. They are looked up by nobody's clock now
 (`kept_walk`) and are born at 0; and a store that has an index twice takes one of them out
-and says that the index is new, so that whoever attaches it builds it from the rows.
+(and every index is built from the rows: 1.2.3, below).
 
 **Rows doubled by 1.0.8, settled.** *Which was committed last* was read off the roads of the
 versions between, where one `UPDATE` had met both since; and a `TRUNCATE` that settles
@@ -2583,6 +2583,72 @@ processes and under one (`clocks`), 30 000 versions under a composite key (`many
 level (`levels`); `update-check.cpp` a transaction inside a transaction (`inside`) and a full
 disk (`full`). 1.2.0's engine under them: 20 of 42 forks settled to the wrong version, all 40
 rows of the last five minutes hidden.
+
+## What a review of the cures found (1.2.3)
+
+1.2.1 was read again, and what it did for a store whose clock had been set back was half of
+it. Each of these was made to happen, by a server of 1.0.8 whose clock was put forward and
+back and this release over its store, before it was cured.
+
+**An index that is there twice was made one, and nobody built it.** `bt_select_record` let
+one of the two catalogue rows go and answered that the index was new. The Parsi compiler's
+`attach_indexes()` drops that answer, and cocolog dropped it for six of its indexes. The rows
+were some in the one tree and some in the other, and an older release had gone on with the
+second, whole tree for as long as the first row was in its future: 1.2.1 took the first. By a
+key: no row of 200; a primary key that was taken, accepted.
+
+So the open looks (`indices_twice`), and says every table is meant (`memory_cut` 2), which is
+what it says of a writer that was cut and is known by its mark alone. Who opened the store
+rebuilds, as after a kill: a server's `mend_store`, which loads every compiled object for it,
+and an embedder's list. An attach is too late to say it, since a server's objects attach at
+their first caller. The mark is written before the first of a pair is let go, because an open
+killed before it had rebuilt leaves the next one no pair to find.
+
+**A sequence that is there twice** was read as its first row in the file's order, and that was
+the one left behind: numbers that had been drawn and committed were drawn again. The number
+that went furthest, in the direction of `STEP`, is written into the row that stays
+(`seq_rows_cb`).
+
+**A row's version, or a stranger in its place.** Who names a version that was freed was born
+before its place was given away, and so before the stranger: that rests on stamps that never
+go back, and it is of older releases' stamps that a `TRUNCATE` asks it. A clock an hour ahead,
+a `TRUNCATE`, the clock set right, and 40 rows more: each of these stood in a place that a row
+of the hour ahead still named, and was born, by its stamp, before that one. 40 forks; and
+settled, 40 rows gone. Two things are asked now (`forks_weigh`).
+
+* *Was the version still standing.* The commit that gives a version birth ends the one it was
+  made from, and where two sessions made theirs from one, the later commit's stamp is the one
+  that stays in it. So no true version was born after its parent had ended (`fork_child`
+  answers 2) -- unless its road was shortened, and then the version where the roads meet names
+  one of the rows, which this engine has it do since 1.2.1 and no other.
+* *Have they a `UNIQUE` key in common.* Two rows have none. This is what settles it where the
+  table has such an index. The stamps cannot: a stranger that was still standing when the
+  hour had passed is to be told from a true version by nothing else.
+
+| | one key in common | a UNIQUE index, no key in common | no UNIQUE index |
+|---|---|---|---|
+| the stamps say so | one row | in doubt | one row |
+| only the address does | one row | two rows, nothing said | in doubt |
+
+What is in doubt is counted by itself, never deleted, and keeps its proof. A row that two
+sessions gave two names is among it, which 1.2.0 would have settled: a row kept that is one too
+many can be deleted, and one deleted that was somebody's cannot be had back.
+
+**The streams, and then the sequence.** `seq_current` took the sequence's own lock and waited
+for the streams' guard with it; `seq_next`, called with the guard in hand, waited for the lock.
+All five take the guard first.
+
+**A hole in a file.** A mapping writes where the file is long enough, and a writer killed after
+`grow` had moved the end leaves up to a megabyte that has no blocks. The next open refrees
+those pages, and on a full disk with no journal that write was SIGBUS, at every start; so was
+the first write into a sparse copy. A writer has the blocks of the whole file before it begins
+(`mapbuf::open`), and room for the last page and its slice (`page_room_or_refuse`), or the
+store is not opened. Refusing each write as it came was tried first: with some of a tree's
+writes in the file and others not, an index led round in a circle at the next open.
+
+`fork-check.cpp` has the pair and the sequence (`kept`) and the strangers (`strangers`),
+`journal-check.cpp` the full disk (`roomless`) and the two locks (`drawn`),
+`Test/run-twice-e2e.sh` a server over such a store. Sixteen rules, each red with it taken out.
 
 ## Build and run
 

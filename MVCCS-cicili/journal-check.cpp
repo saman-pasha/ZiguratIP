@@ -90,7 +90,8 @@ extern "C" ssize_t pread (int fd, void* s, size_t n, off_t at) {
 }
 extern "C" int fallocate (int fd, int how, off_t at, off_t n) {
   static auto to = real<int (*) (int, int, off_t, off_t)>("fallocate");
-  if (no_room && file_of(fd) >= 0) { errno = ENOSPC; return -1; } return to(fd, how, at, n);
+  if (no_room && file_of(fd) >= 0) { const off_t was = lseek(fd, 0, SEEK_CUR), hole = lseek(fd, at, SEEK_HOLE); lseek(fd, was, SEEK_SET); if (hole >= at + n) return 0; errno = ENOSPC; return -1; }
+  return to(fd, how, at, n);
 }
 extern "C" int ftruncate (int fd, off_t n) noexcept {
   static auto to = real<int (*) (int, off_t)>("ftruncate");
@@ -261,7 +262,7 @@ static std::string mark_of (const std::string& hex) { return beside(hex, "byteor
 static int open_all (bool fresh) {
   const std::ios_base::openmode mode = std::ios::in | std::ios::out | (fresh ? std::ios::trunc : (std::ios_base::openmode)0);
   Zigurat::binarystream *h, *d;
-  if (plain) { h = new seenstream(HEX, mode, 0); d = new seenstream(DAT, mode, 1); }
+  if (plain) { for (int f = 0; f < 2; f++) { errno = 0; seenstream* made = new seenstream(f ? DAT : HEX, mode, f); if (!made->own->is_open()) throw Zigurat::ZiguratException(1, std::string("a file of the store's cannot be mapped: ") + strerror(errno)); (f ? d : h) = made; } }
   else {
     const std::string files[2] = { HEX, DAT }; Journal::refusal no;
     if (!Journal::open(journal_of(HEX), files, mark_of(HEX), fresh ? Journal::emptied : Journal::kept, true, no)) throw Zigurat::ZiguratException(1, "the store's journal: " + (no.why.empty() ? std::string(strerror(no.error)) : no.why));
@@ -751,13 +752,55 @@ static void reopened () {
 }
 static void again () { numbers_drawn(); reopened(); }
 
+// ---- 7. a full disk, and no journal ------------------------------------------------------------
+// the files are written in place then, through a mapping, where a write with no block under it
+// is no refusal and is the end of the process: a store is opened with all of its own, or not
+static bool holed (const std::string& f) { struct stat st; return !stat(f.c_str(), &st) && (off_t)st.st_blocks * 512 < st.st_size; }
+static std::string tried (std::function<void ()> f) { try { f(); return ""; } catch (const std::exception& e) { return e.what(); } }
+static void roomless () {
+  plain = true; place("-f"); sweep(); const auto fill = [] (int from, int n) { begin_transaction(g_m); for (int i = 0; i < n; i++) insert(i % 7, from + i, i % 4); };
+  const auto says = [] (const std::string& why) { const bool so = why.find(strerror(ENOSPC)) != std::string::npos; if (!so) printf("     said: %s\n", why == "" ? "nothing" : why.c_str()); return so ? 0 : 1; };
+  in_a_process([=] { open_all(true); fill(0, 5); commit_transaction(g_m); fill(1000, 3000); return 0; });
+  check("7. (a process killed as it wrote, its files longer than what the disk has of them)", holed(DAT) && holed(HEX), 1);
+  for (int i = 0; i < 2; i++) check("7. on a full disk the next one is refused, by name", in_a_process([=] { watch(); no_room = 1; return says(tried([] { open_all(false); })); }), 0);
+  check("     and with room it is all there", rows_there(), 5);
+  // a copy that has no blocks for its empty stretches, of a store that is whole
+  in_a_process([=] { open_all(false); fill(5, 15); commit_transaction(g_m); return 0; });
+  if (system(("for f in " + HEX + " " + DAT + "; do cp --sparse=always $f $f.s && mv $f.s $f; done").c_str())) failures++;
+  check("7. (a sparse copy)", holed(DAT), 1);
+  check("7. on a full disk it is refused, by name", in_a_process([=] { watch(); no_room = 1; return says(tried([] { open_all(false); })); }), 0);
+  check("     and with room it is as it was", rows_there(), 20);
+  check("     and takes what is written", in_a_process([=] { open_all(false); fill(100, 40); commit_transaction(g_m); return 0; }) == 0 && rows_there() == 60, 1);
+  // and a store that has all its blocks, and wants more
+  check("7. a new page on a full disk is refused for the disk, not for the address space", in_a_process([=] { open_all(false); watch(); no_room = 1; const int e = says(tried([=] { fill(1000, 5000); })); if (e == 0) rollback_transaction(g_m); no_room = 0; fill(1000, 40); commit_transaction(g_m); return e; }), 0);
+  check("     and the disk with room again, one is made", rows_there(), 100);
+  // one whose last page was cut in the making: it is made whole at the open, or the open is refused
+  { std::ofstream o(DAT, std::ios::binary | std::ios::app); o << std::string(100, 'x'); }
+  check("7. a page cut in the making, on a full disk: refused, by name", in_a_process([=] { watch(); no_room = 1; return says(tried([] { open_all(false); })); }), 0);
+  check("     and with room it is as it was", rows_there(), 100);
+  plain = false; sweep();
+}
+
+// ---- 8. a sequence that one thread reads and another draws from -----------------------------------
+static Sequence* drawn_from;
+static void remap_and_draw (void* mm, Pointer* p) { seq_next(drawn_from); remap(mm, p); }
+static void drawn_beside () {
+  place("-d"); sweep(); put_there(mark_of(HEX), MACHINES);
+  check("8. numbers drawn with the store in hand, beside a thread that asks what the last was", in_a_process([] {
+    alarm(20); open_all(true); Sequence s = numbers(); drawn_from = &s; begin_transaction(g_m); for (int i = 0; i < 300; i++) insert(i % 7, i, i % 4); commit_transaction(g_m);
+    std::atomic<bool> done{ false }; std::atomic<long> asked{ 0 }; std::thread t([&] { begin_transaction(g_m); while (!done) { seq_current(&s); asked++; } commit_transaction(g_m); });
+    while (asked == 0) usleep(200); begin_transaction(g_m); for (int i = 0; i < 60; i++) { rebuild_indexes(g_m, ROW_KEY, name_indexes, remap_and_draw); usleep(500); } const int64_t n = seq_current(&s); commit_transaction(g_m); done = true; t.join();
+    if (n != 60 * 300 + 1 || asked == 0) printf("     drawn to %ld, asked %ld times\n", (long)n, asked.load()); return n == 60 * 300 + 1 && asked > 0 ? 0 : 1; }), 0);
+  sweep();
+}
+
 static void before () {
   plain = true; place(""); long made;
   run_by(11, 4, 22); const long bad = stops((int)asked("JOURNAL_TIMES", 1), (size_t)asked("JOURNAL_EVERY", 1), 99, made);
   printf("     mapped shared, no journal: of %ld stops %ld leave the store wrong\n", made, bad); sweep();
 }
 
-static const struct { const char* name; void (*run) (); } SECTIONS[] = { { "stops", stops_everywhere }, { "refusals", refusals }, { "leavings", leavings }, { "marks", marks }, { "unread", unread }, { "again", again } };
+static const struct { const char* name; void (*run) (); } SECTIONS[] = { { "stops", stops_everywhere }, { "refusals", refusals }, { "leavings", leavings }, { "marks", marks }, { "unread", unread }, { "again", again }, { "roomless", roomless }, { "drawn", drawn_beside } };
 int main (int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   if (argc > 1 && !strcmp(argv[1], "before")) { before(); return 0; }

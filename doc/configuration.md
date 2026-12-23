@@ -109,7 +109,9 @@ at, a store would be rewritten, not read.
 through a buffer, slower, with no journal. Under `FILE`, or `MAP` with `JOURNAL: FALSE`, a
 write or a sync that the disk has refused is one for good: no commit says yes from then on,
 and the next start has the store as a killed server leaves it. A full disk is met before it
-comes to that, as a row there is no room for.
+comes to that, as a row there is no room for; and a start whose files have less of the disk
+than they are long -- the last server was killed as they grew, or they are a sparse copy -- is
+refused where the disk has not the rest (1.2.3).
 
 ## MEMORY/JOURNAL
 

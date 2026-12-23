@@ -1,0 +1,58 @@
+-- What Test/run-twice-e2e.sh asks a server over a store that has an index and a
+-- sequence twice: a table with two keys, a sequence, and what counts by each.
+
+TABLE twicetest::things
+BEGIN
+    COLUMN id   AS Long PRIMARY KEY;
+    COLUMN name AS String UNIQUE KEY NOT NULL;
+    COLUMN n    AS Long;
+END
+
+SEQUENCE twicetest::numbers
+BEGIN
+    FROM 1;
+    TO Long::MAX;
+    STEP 1;
+END
+
+PROCEDURE twicetest::put(p_id AS Long, p_name AS String)
+RETURNS Long
+REQUIRES twicetest::things
+BEGIN
+    INSERT INTO twicetest::things VALUES (p_id, p_name, p_id);
+    RETURN p_id;
+END
+
+PROCEDURE twicetest::by_id(p_id AS Long)
+RETURNS Long
+REQUIRES twicetest::things
+BEGIN
+    DECLARE rows AS Long = 0;
+    SELECT rows = rows + 1 FROM twicetest::things WHERE id == p_id;
+    RETURN rows;
+END
+
+PROCEDURE twicetest::by_name(p_name AS String)
+RETURNS Long
+REQUIRES twicetest::things
+BEGIN
+    DECLARE rows AS Long = 0;
+    SELECT rows = rows + 1 FROM twicetest::things WHERE name == p_name;
+    RETURN rows;
+END
+
+PROCEDURE twicetest::all_rows()
+RETURNS Long
+REQUIRES twicetest::things
+BEGIN
+    DECLARE rows AS Long = 0;
+    SELECT rows = rows + 1 FROM twicetest::things;
+    RETURN rows;
+END
+
+PROCEDURE twicetest::draw()
+RETURNS Long
+REQUIRES twicetest::numbers
+BEGIN
+    RETURN twicetest::numbers::NEXT();
+END

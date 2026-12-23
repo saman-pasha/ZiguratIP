@@ -424,7 +424,7 @@ struct EngineMemoryHandle {
   // an older release doubled is said on the server's own console (1.2.0)
   template <typename T> size_t truncate () {
     const size_t freed = ::truncate_forks(m, T::hash_key, &engine_name_indexes<T>, &engine_remap_row<T>, &engine_remove_row<T>);
-    char found[600];
+    char found[900];
     if (::engine_truncate_found(found, sizeof found) != 0)
       std::cerr << "Warning: TRUNCATE " << engine_table_name<T>() << ": " << found << std::endl;
     return freed;

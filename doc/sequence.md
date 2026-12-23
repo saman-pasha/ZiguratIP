@@ -39,6 +39,11 @@ with it, and the next one hands it out again: so do not act on a number outside 
 print it, send it -- before the commit. A number that was rolled back is as good as one that
 was committed, unless the disk refused to take it: a rollback has nobody to tell.
 
+A store that has a sequence twice, which a machine's clock set back under a release before
+1.2.1 made, goes on from the number that went furthest (1.2.3). What the two had both given
+out before is in the tables twice already, and a `TRUNCATE` counts the rows that share a
+`UNIQUE` key for it.
+
 ## GLOBAL BACK() RETURNS Long
 
 Returns a current available value then sets a current available value subtract by STEP value.

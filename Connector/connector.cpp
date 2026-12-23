@@ -186,6 +186,13 @@ namespace Zigurat
   ResultType Connector::result()
   {
     ResultType type = (ResultType)this->_stream->read_std_ubyte();
+    // A CONNECTION THAT HAS ENDED ANSWERS NOTHING, and that is no yes (1.2.3).
+    // The server ends one when it has refused a call, or itself; a byte read
+    // from what is closed came back as nought, which is SUCCESSFUL_DONE. So
+    // every call and every commit after a refusal was said to have been made,
+    // and none was
+    if (this->_stream->fail())
+      throw ConnectorException("the server has ended the connection: open it again");
     switch (type) {
     case ResultType::EXCEPTION_THROWN:
       throw ConnectorException(this->_stream->read_std_string());
@@ -260,9 +267,14 @@ namespace Zigurat
 
   void Connector::rollback()
   {
-    this->function("rollback");
-    if (this->result() != ResultType::SUCCESSFUL_DONE) {
-      throw ConnectorException(this->_stream->read_std_string());
+    try {
+      this->function("rollback");
+      if (this->result() != ResultType::SUCCESSFUL_DONE) {
+	throw ConnectorException(this->_stream->read_std_string());
+      }
+    } catch (const ConnectorException&) {
+      // one that has ended is rolled back by the server, as was asked
+      if (!this->_stream->fail()) throw;
     }
   }
 

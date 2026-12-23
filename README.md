@@ -970,7 +970,7 @@ Tests are `ZTEST(Suite, name)` blocks in `Test/test_*.cpp`, registered at load
 time, so a new file needs nothing but a line in `Test/Makefile`. `Test <filter>`
 runs one suite or one case; `Test --help` lists what is there.
 
-Five scripts do the things a unit test cannot see, because they need two
+Six scripts do the things a unit test cannot see, because they need two
 processes:
 
 | | |
@@ -980,8 +980,9 @@ processes:
 | `Test/run-reload-e2e.sh` | a library replaced under a running server |
 | `Test/run-cache-e2e.sh` | the three cache modes answering alike, an object compiled again under a running server, a table's first callers all at once |
 | `Test/run-update-e2e.sh` | two clients that write one row, claim one job, want one `UNIQUE` key |
+| `Test/run-twice-e2e.sh` | a store that has each index and a sequence twice, as a clock set back left it |
 
-The second and the third need `demo/build.sh` to have run. All five start their
+The second and the third need `demo/build.sh` to have run. All six start their
 own server and stop it again.
 
 ---
@@ -1051,6 +1052,32 @@ suite passes. Some things are known to be incomplete:
   (`Indexes rebuilt: 2 table(s), whose writer was killed`). Through 1.0.5 one
   kill in sixty of a process that did nothing but write left an index off its
   table until a `TRUNCATE` (MVCCS-cicili/README.md, 1.0.6).
+- **A store whose clock was ever set back under an earlier release (1.2.3).** Take it over
+  1.2.1 and 1.2.2, which could lose rows of such a store.
+  - *An index that is there twice* was made one, and not built again: a server's compiled
+    objects did not listen. Every lookup by a key missed the rows that had been in the other
+    tree, and a `PRIMARY KEY` that was taken was given out again. The open finds the pair
+    now, and every index of the store is built from the rows before anybody asks
+    (`Indexes rebuilt: 7 table(s), the store having 2 index(es) twice`); no object has to be
+    compiled again. *A sequence that is there twice* goes on from the number that went
+    furthest, not from the one left behind.
+  - *A `TRUNCATE` took rows for one another.* It told a doubled row by its versions' roads
+    and by stamps that do not go back, and an earlier release's did: forty rows with keys of
+    their own were said to stand in eighty versions, and `engine_settle_forks(1)`, which the
+    warning recommends, deleted them. Rows are made one now only where they have a `UNIQUE`
+    key in common, or, in a table that has none, where the stamps leave no doubt; what is in
+    doubt is counted, and kept ([doc/truncate.md](doc/truncate.md)).
+- **A connection that has ended says so (1.2.3).** A server ends the connection of a call it
+  refuses. The `Connector` read nought from it, which is *done*: every call and every
+  `COMMIT` after a refusal was said to have been made, and none was. They throw now;
+  `ROLLBACK` does not, being what the server has done; and `CLOSE` and `OPEN` begin again.
+- **A sequence asked where it stands beside one that draws from it (1.2.3)**, a `CURRENT`
+  beside an `INSERT` with a `NEXT`: each held what the other waited for, and the server
+  stood still.
+- **A full disk, without the journal (1.2.3).** A store whose last server was killed as its
+  files grew, or that was copied sparse, ended the next one with a bus error. A start that
+  finds no room for what the files lack is refused, by name; and a row refused for want of
+  room says `No space left on device`, where it blamed the address space.
 - **Random bytes come from the kernel's own call (1.2.2).** 1.2.1 closed a thread's
   `/dev/urandom` as the thread ended, for which the C library wants 32 bytes at the first
   use, and a process that had none left was ended by it. No file is held open now.

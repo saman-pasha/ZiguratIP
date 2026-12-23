@@ -20,7 +20,8 @@ LibraryPool            library_pool;
 // index cut in the middle too (mvccs-lib.cicili, "A WRITER CUT IN THE MIDDLE
 // OF A TREE"). The open says so and knows no table; the compiled objects are
 // the tables, and each said it was here as it was loaded. So the indexes of
-// those that were being written are rebuilt here, before anybody can ask.
+// those that were being written are rebuilt here, before anybody can ask. And
+// every table's, where the open found the store to have an index twice (1.2.3).
 //
 // GLOBAL has every object loaded by now. The other two modes load one when it
 // is wanted, which is too late, so all are loaded for this, and closed after
@@ -42,7 +43,12 @@ static void mend_store()
   }
 #endif
   const int64_t tables = tables_mend(globals_memory());
-  std::cout << "Indexes rebuilt: " << tables << " table(s), whose writer was killed" << std::endl;
+  const int64_t twice = memory_twice(globals_memory());
+  std::cout << "Indexes rebuilt: " << tables << " table(s), ";
+  if (twice > 0)
+    std::cout << "the store having " << twice << " index(es) twice, which the machine's clock, set back under an earlier release, had made" << std::endl;
+  else
+    std::cout << "whose writer was killed" << std::endl;
   while (!opened.empty()) {
     LibraryLoader::close(opened.back());
     opened.pop_back();
