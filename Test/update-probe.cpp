@@ -116,6 +116,16 @@ static int work () {
     long wrong = 0; for (long i = 0; i < 30; i++) wrong += once("updatetest::by_name", "wanted " + std::to_string(i)) != 1;
     check("eight clients want thirty names: thirty are had", got, 30); check("     and each is one row's", wrong, 0); check("     and nothing threw", threw, 0);
     check("     and a refused row, its refusal caught, is not in the table", once("updatetest::total"), 34000000 + want); }
+
+  // a transaction inside a procedure's, on a thread of its own: committed whatever the
+  // caller's comes to, or taken back; and what it throws is the caller's to hear
+  { Connector c; c.open("127.0.0.1", port, true, 30); call(c, "updatetest::apart", 9001L, std::string("apart one"), 1L); c.rollback();
+    check("TRANSACTION BEGIN: its row stands, the caller's transaction rolled back", once("updatetest::by_name", std::string("apart one")), 1);
+    call(c, "updatetest::apart", 9002L, std::string("apart two"), 0L); c.commit();
+    check("     one that does not commit leaves nothing", once("updatetest::by_name", std::string("apart two")), 0);
+    once("updatetest::put", 9003L, std::string("apart two"), 88L); check("     nor keeps its key", once("updatetest::by_name", std::string("apart two")), 1);
+    std::string said = "nothing"; try { call(c, "updatetest::apart", 9004L, std::string("apart one"), 1L); } catch (const std::exception& e) { said = e.what(); }
+    check("     one that throws throws here", said.find("duplicate") != std::string::npos || said.find("unique") != std::string::npos || said.find("Unique") != std::string::npos, 1); if (said == "nothing") std::cout << "     it said " << said << std::endl; }
   return failures != 0;
 }
 

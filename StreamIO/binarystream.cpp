@@ -11,6 +11,15 @@ namespace Zigurat
     return false;
   }
 
+  bool binarystream::keeps_order() const
+  {
+    return false;
+  }
+
+  void binarystream::keep()
+  {
+  }
+
   bool binarystream::make_room(std::streamsize)
   {
     return true;

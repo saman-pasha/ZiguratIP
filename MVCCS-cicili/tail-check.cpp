@@ -43,6 +43,7 @@
 #include "engine.hpp"
 #include "filestream.hpp"
 #include "mapstream.hpp"
+#include "test-store.hpp"
 
 // the hint's own counter, exported beside mvccs_cursor_steps
 int64_t mvccs_tail_appends ();
@@ -59,9 +60,7 @@ static const char* ROWS = "/tmp/mvccs-tail-rows.txt";
 
 static Zigurat::binarystream* open_store (const char* path, bool fresh) {
   const std::ios_base::openmode mode = std::ios::in | std::ios::out | (fresh ? std::ios::trunc : (std::ios_base::openmode)0);
-  const char* env = getenv("STORE_MAP");
-  if (env && env[0] == '1') return new Zigurat::mapstream(std::string(path), mode);
-  return new Zigurat::filestream(std::string(path), mode);
+  return test_stream(path, mode);
 }
 
 static uint8_t ROW_KEY[20] = { 7,14,21,28,35,42,49,56,63,70,77,84,91,98,105,112,119,126,133,140 };

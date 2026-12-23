@@ -265,6 +265,10 @@ void memory_reader_paths (Memory * m, const char * hex, const char * data);
 // mvccs-lib.cicili.
 int store_order_check (const char * dir, char * err, size_t errcap);
 
+// A MARK BESIDE A STORE THAT IS THERE AFTER A MACHINE'S STOP (1.1.0): N bytes in
+// the file at PATH and its name in its directory, synced. 1, or 0 with errno
+int store_mark_write (const char * path, const void * bytes, size_t n);
+
 // the DBA plumbing behind the binary protocol
 void dba_pagefiles (Memory * m, Zigurat::binarystream * out);
 void dba_pointers (Memory * m, Zigurat::binarystream * out);

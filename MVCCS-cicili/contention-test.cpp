@@ -36,13 +36,12 @@
 #include <cstdlib>
 #include "../home/include/filestream.hpp"
 #include "../home/include/mapstream.hpp"
+#include "test-store.hpp"
 // STORE_MAP=1 in the environment opens the store mapped (mapstream) rather
 // than through a filebuf (filestream): the same suite over both kinds of
 // stream. Streams are heap objects here so the choice is one function.
 static Zigurat::binarystream* open_store (const char* path, std::ios_base::openmode mode) {
-  const char* env = getenv("STORE_MAP");
-  if (env && env[0] == '1') return new Zigurat::mapstream(std::string(path), mode);
-  return new Zigurat::filestream(std::string(path), mode);
+  return test_stream(path, mode);
 }
 
 // --- an indexed table, as compilerddl.cpp emits it --------------------------

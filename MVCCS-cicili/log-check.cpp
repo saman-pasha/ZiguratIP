@@ -55,15 +55,14 @@
 #include "engine.hpp"
 #include "filestream.hpp"
 #include "mapstream.hpp"
+#include "test-store.hpp"
 
 static const char* HEX = "/tmp/mvccs-log-hexmap.bin";
 static const char* DAT = "/tmp/mvccs-log-data.bin";
 
 static Zigurat::binarystream* open_store (const char* path, bool fresh) {
   const std::ios_base::openmode mode = std::ios::in | std::ios::out | (fresh ? std::ios::trunc : (std::ios_base::openmode)0);
-  const char* env = getenv("STORE_MAP");
-  if (env && env[0] == '1') return new Zigurat::mapstream(std::string(path), mode);
-  return new Zigurat::filestream(std::string(path), mode);
+  return test_stream(path, mode);
 }
 
 static uint8_t ROW_KEY[20] = { 2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40 };

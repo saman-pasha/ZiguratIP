@@ -29,14 +29,13 @@
 #include "engine.hpp"
 #include "filestream.hpp"
 #include "mapstream.hpp"
+#include "test-store.hpp"
 #include "zexception.hpp"
 
 static std::string HEX, DAT;
 static Zigurat::binarystream* open_store (const std::string& path) {
   const std::ios_base::openmode mode = std::ios::in | std::ios::out | std::ios::trunc;
-  const char* env = getenv("STORE_MAP");
-  if (env && env[0] == '1') return new Zigurat::mapstream(path, mode);
-  return new Zigurat::filestream(path, mode);
+  return test_stream(path, mode);
 }
 
 static uint8_t ROW_KEY[20] = { 12,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,41 };

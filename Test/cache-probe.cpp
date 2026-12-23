@@ -9,7 +9,8 @@
 //   cache-probe reload PORT COMMAND   what cachetest::answer returns; COMMAND
 //                                     run, which compiles it again; and what it
 //                                     returns to this connection's next transaction
-//   cache-probe refused PORT FILE     a call whose commit fails, where each call
+//   cache-probe refused PORT FILE HTTP-PORT
+//                                     a call whose commit fails, where each call
 //                                     is committed: FILE is there while it does
 //                                     (Test/refuse-commit.cpp, in the server)
 //   cache-probe up PORT SECONDS       whether anybody listens there, by then
@@ -366,6 +367,11 @@ static int refused_commit(const char* file)
   if (said.find("refuses this commit") == std::string::npos) { std::cout << "FAIL a call whose commit failed: " << said << std::endl; failures++; }
   else std::cout << "ok   a call whose commit failed says so" << std::endl;
   check("     and its row is not there, the one before it is", ask("cachetest::ask_first"), before + 1);
+  std::ofstream(file) << std::endl;
+  said = page("/cachetest/put_page.zt");
+  unlink(file);
+  check("a page whose commit failed is a 500, and not the page", said.compare(0, 12, "HTTP/1.1 500") == 0 && said.find("put ") == std::string::npos ? 1 : 0, 1);
+  check("     and its row is not there", ask("cachetest::ask_first"), before + 1);
   return failures ? 1 : 0;
 }
 
@@ -388,7 +394,7 @@ int main(int argc, char** argv)
       return 0;
     }
     if (verb == "first" && argc > 3) return first_callers(std::atoi(argv[3]));
-    if (verb == "refused" && argc > 3) return refused_commit(argv[3]);
+    if (verb == "refused" && argc > 4) { hport = argv[4]; return refused_commit(argv[3]); }
     if (verb == "reload" && argc > 3) {
       Caller c;
       const long before = c.call("cachetest::answer");

@@ -1,11 +1,34 @@
 #include "mapstream.hpp"
+#include "imagebuf.hpp"
+#include <cerrno>
+#include <memory>
 
 namespace Zigurat
 {
 
-  static mapbuf* buffer_of(std::basic_streambuf<char>* buf)
+  static storebuf* buffer_of(std::basic_streambuf<char>* buf)
   {
-    return dynamic_cast<mapbuf*>(buf);
+    return dynamic_cast<storebuf*>(buf);
+  }
+
+  // PATH's buffer: over its image, where a journal keeps one, or over the file.
+  // Null with errno where it cannot be opened. An image is not emptied: whoever
+  // opened the store said whether it is fresh (storejournal::open)
+  static storebuf* opened(const std::string& path, std::ios_base::openmode mode)
+  {
+    const bool write = (mode & std::ios_base::out) != 0;
+    if (const std::shared_ptr<storeimage> image = storejournal::attach(path, write)) {
+      if (!(mode & std::ios_base::trunc) || image->size() == 0) return new imagebuf(image, write);
+      storejournal::detach(image, write);
+      errno = EBUSY;
+      return nullptr;
+    }
+    mapbuf* file = new mapbuf();
+    if (file->open(path, mode) != nullptr) return file;
+    const int e = errno;
+    delete file;
+    errno = e;
+    return nullptr;
   }
 
   mapstream::mapstream()
@@ -16,33 +39,29 @@ namespace Zigurat
   mapstream::mapstream(std::basic_string<char> filename, std::ios_base::openmode mode)
     : hbostream(new mapbuf())
   {
-    if (buffer_of(this->rdbuf())->open(filename, mode) == nullptr)
-      this->setstate(std::ios_base::failbit);
+    this->open(filename, mode);
   }
 
   void mapstream::open(std::basic_string<char> filename, std::ios_base::openmode mode)
   {
-    mapbuf* buffer = buffer_of(this->rdbuf());
-    if (buffer == nullptr) {
+    if (storebuf* had = buffer_of(this->rdbuf())) had->close();
+    storebuf* made = opened(filename, mode);
+    if (made == nullptr) {
       this->setstate(std::ios_base::failbit);
       return;
     }
-    buffer->close();
-    if (buffer->open(filename, mode) == nullptr)
-      this->setstate(std::ios_base::failbit);
-    else
-      this->clear();
+    delete this->rdbuf(made);          // which clears the state as well
   }
 
   bool mapstream::is_open() const
   {
-    mapbuf* buffer = buffer_of(this->rdbuf());
+    const storebuf* buffer = buffer_of(this->rdbuf());
     return buffer != nullptr && buffer->is_open();
   }
 
   void mapstream::close()
   {
-    mapbuf* buffer = buffer_of(this->rdbuf());
+    storebuf* buffer = buffer_of(this->rdbuf());
     if (buffer != nullptr) buffer->close();
   }
 
@@ -70,14 +89,26 @@ namespace Zigurat
 
   bool mapstream::sync_to_disk()
   {
-    mapbuf* buffer = buffer_of(this->rdbuf());
+    storebuf* buffer = buffer_of(this->rdbuf());
     return buffer != nullptr && buffer->sync_to_disk();
   }
 
   bool mapstream::make_room(std::streamsize length)
   {
-    mapbuf* buffer = buffer_of(this->rdbuf());
+    storebuf* buffer = buffer_of(this->rdbuf());
     return buffer != nullptr && buffer->make_room(length);
+  }
+
+  bool mapstream::keeps_order() const
+  {
+    const storebuf* buffer = buffer_of(this->rdbuf());
+    return buffer != nullptr && buffer->keeps_order();
+  }
+
+  void mapstream::keep()
+  {
+    storebuf* buffer = buffer_of(this->rdbuf());
+    if (buffer != nullptr) buffer->keep();
   }
 
   mapstream::~mapstream()

@@ -151,8 +151,20 @@ namespace Zigurat
     // mapping widens itself to LENGTH and changes nothing in its file, so a
     // refusal leaves the stream exactly as it was. The engine asks it of
     // both its files before it writes a fresh page (mvccs-lib.cicili,
-    // allocate_new_page). Declared LAST, so no virtual before it moves.
+    // allocate_new_page). Declared after every virtual that was here before
+    // it, and what follows after it: none that a compiled object calls by its
+    // place has moved.
     virtual bool make_room(std::streamsize);
+
+    // WHETHER THE DISK KEEPS THE ORDER THINGS ARE WRITTEN IN (1.1.0), sync or no
+    // sync: a store with a journal is after a stop as it was at one moment, all of
+    // it. What a sync is wanted for there is a promise -- a commit -- and never to
+    // have one write follow another.
+    virtual bool keeps_order() const;
+
+    // what is written now is wanted after a clean close, though nobody commits:
+    // a store that promised nothing is let go without a sync
+    virtual void keep();
 
     template <typename F> static int64_t pack_size(const F&);
     template <typename F, typename... Rs> static int64_t pack_size(const F&, const Rs&...);

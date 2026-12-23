@@ -646,7 +646,8 @@ filebuf has; and a read-only mapping learns a writer's growth by itself
 (fstat when a read reaches past the length it knew), so per-thread
 readers over a growing store keep answering. Durability is `msync` of
 the written range and then `fsync`, in the same data-before-hexmap
-order as before. `Test/test_streamio.cpp` pins the three rules.
+order as before, or since 1.1.0 a journal's ("A machine that stops",
+below). `Test/test_streamio.cpp` pins the three rules.
 
 Same machine, same benchmarks, timed by the shell; the last column is
 the store mapped, everything before it in place:
@@ -2077,11 +2078,10 @@ objects say they are there as they are loaded (`engine_register_table`), and the
 server calls `tables_mend(m)`, which does all of it. A consumer that does none of
 it reads what a cut tree says, as before, and every later open goes on saying it.
 
-**What it does not cover.** A machine that stops, and not only a process: its files
-keep whatever pages the kernel had written, in any order, between two syncs. A
-commit that returned is safe there (three syncs, data before hexmap); one that
-was cut may leave a tree in pieces with no staged row to tell of it. `TRUNCATE`
-puts such a table right.
+**What it did not cover** was a machine that stops, and not only a process: its files
+keep whatever pages the kernel had written, in any order, between two syncs. Since
+1.1.0 a journal leaves of a stopped machine what a killed process leaves, and this
+section mends it ("A machine that stops", below).
 
 ### A delete of many rows that now and then took a hundred times as long
 
@@ -2306,6 +2306,106 @@ bound's own key is in every range; and a `ULong`'s key is its signed twin, whose
 breaks at 2^63, so `bt_cursor_unsigned` walks two ranges, as one statement, or an
 `UPDATE` that moves its key would meet in the second what it made in the first.
 `Test/run-where-e2e.sh` asks 374 questions by keys and without.
+
+## A machine that stops (1.1.0)
+
+Its power gone, its kernel dead. The store's two files were mapped shared, so between
+two syncs the kernel wrote any page of them, in any order, and a stop left each block of
+4 KB as it was at some moment since the last sync: half a commit, a row there by one file
+and not by the other, an index in pieces with no staged row to tell of it. No order of
+syncs in a commit cures that, since the kernel does not wait for one to write.
+
+**So the kernel is given nothing to write.** `StreamIO/storejournal.hpp` maps the two
+files privately, one image of each for the process, and keeps which lines of 64 bytes the
+engine changed. A commit's sync gathers them into one GROUP with a sum over all of it,
+appends it to a journal beside the store and syncs that one file. When 64 MB have
+gathered, and at a clean close, the files are written from the image and synced, and the
+journal begins again under a new salt: a checkpoint. The open writes every whole group
+into the files again. What a stop leaves is then the image as it was at the last group,
+between two of the engine's writes: exactly what a kill leaves, which 1.0.6 mends.
+
+| | mapped shared | with the journal |
+|---|---|---|
+| syncs in a commit | 6 | 1 |
+| commits of one row a second, one session | 382 | 869 |
+| rows a second, 5 000 to a commit | 67 938 | 73 671 |
+
+(one disk, whose sync is quick: 0.05 to 1 ms.) The engine asks its streams whether they
+keep the order of what is written (`keeps_order`); where they do, only the commit itself
+is a sync (`sync_disk`), and what was one for the order's sake is none (`sync_order`).
+A process's first commit has three more: the two files, which may be a copy that was made
+a moment ago, and the mark.
+
+* **A commit the disk refuses is refused, and stays so.** `sync_disk` answers, and the
+  commit asks: a full disk or a sync that failed takes the intention back and throws `the
+  commit could not be put on the disk (...): roll back`. Through 1.0.12 nobody asked, and
+  the client was told it was kept. What the disk took of it is cut off the journal at
+  once, so that neither a kill nor a close brings it back. A machine that stops before the
+  next commit may still have it: the disk said that it did not, and it did.
+* **A number that was drawn is not drawn again** by the server after it, killed or not,
+  though its transaction wrote no row or was rolled back: the commit or the rollback puts
+  it in the journal (`seq_write`, `drawn_sync`). It was in the kernel's hands before.
+* **The byte-order mark says `JOURNAL`** from before the first group until the journal is
+  empty, each on the disk before what follows. A release before this one refuses the store
+  while it says so ("neither this machine's nor its reverse"), where it would have opened
+  it as it was at the last checkpoint and written. A clean close puts the mark back. The
+  server is ended by a signal and closes nothing, so after 1.1.0 has run, go back to an
+  older one through `/MEMORY/JOURNAL: FALSE` once.
+* **And it tells whose a journal is.** Files whose mark is the machine's beside a journal
+  that holds commits are not that journal's -- a backup's, put back over them -- and files
+  whose mark says `JOURNAL` without one have lost the last commits. Each is refused, and so
+  is a store one of whose files is gone; the message says what to do. The three files and
+  the mark are one store: copy `data/` whole, with the server stopped.
+* **A journal the disk cannot read is not one that ends there**: the open is refused with
+  the disk's error, nothing of it written into the files.
+* **A second server on one home is refused**, by name: the journal is locked.
+* The memory an image holds is what was written since the last checkpoint; what is only
+  read is the page cache's, as before. Where there is none for it -- a kernel that counts
+  every page that may be written (`vm.overcommit_memory` 2), `ulimit -d` -- the store is
+  opened without a journal, as 1.0.12 had it, and a line on stderr says so.
+* A process that closes a store and opens it, or another, reads what it opened: a thread's
+  own readers are of one open (`tl_rd_of`). They were of the first store they met.
+* `ZIGURATIP_JOURNAL=0` or `/MEMORY/JOURNAL: FALSE` maps the files shared as before, once
+  what a journal still holds is in them. `ZIGURATIP_JOURNAL_LIMIT` is the 64 MB, in bytes.
+
+Objects compiled for 1.0.12 run with it as they are: `binarystream`'s two new virtual
+functions come after all the others.
+
+**What it does not cover.** A disk that says it has synced when it has not. A block the
+disk itself loses. `/MEMORY/STORE_IO: FILE`. On macOS the sync is a barrier, which keeps
+the order and may lose the last commits: the store is whole, as it was moments before.
+
+`journal-check.cpp` holds it. It stands in front of `pwrite`, `ftruncate` and the syncs,
+runs some hundred transactions over four indexes once, and then makes up what the disk
+could hold for a stop at EVERY call there was, by the dice: sectors and pages of what was
+not synced, the end before the beginning, a sector of the journal spoilt, a length that
+came and a length that did not. One in four is stopped again while it opens; one in eight
+is a process killed there, whose machine stops as the next one opens; and where the mark
+is the machine's, an older release opens one in three and writes. One run is over a store
+that was just copied there, and one over a disk that refuses a call in nine. Of some 6 500
+such disks none may be anything but the last commit that returned, or the one under way.
+Then a disk that refuses each call of a commit, and one that cannot read. Taking any one
+rule out turns it red (of a third of those stops):
+
+| taken out | wrong |
+|---|---|
+| the journal's sync | 1 672 of 5 364 |
+| the files' sync before the next epoch | 779 of 1 940 |
+| the next epoch's header synced before its first group | 4 of 2 770 |
+| the same after a checkpoint that could not begin its epoch | 1 of 1 342, all of a refusing disk's |
+| the epoch's salt | 29 of 2 077 |
+| the group's sum | 36 of 2 077 |
+| a group on a block of its own | 3 of 2 276 |
+| a checkpoint's group before the blocks it writes | 51 of 1 449 |
+| the replayed files' sync before the journal is emptied | 13 of 2 170 |
+| the files before the journal at a close | 30 of 2 164 |
+| the journal's sync before it is poured into the files | 7 of 2 137 |
+| the files' sync before a process's first group | 35 of 64 over a copied store |
+| the emptied journal's sync before the mark is the machine's | 4 of 2 242 |
+| the mark's sync | 601 of 2 011 |
+| the mark before the first group | 7 of 2 141 |
+| a refused group taken out | 279 of 422 of a refusing disk's |
+| the same where it cannot be cut off | 4 of 24 refusals |
 
 ## Build and run
 

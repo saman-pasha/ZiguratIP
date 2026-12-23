@@ -42,6 +42,8 @@
         (method good () (out bool))
         (method make_room ((int64_t length)) (out bool))
         (method clear () (out void))
+        (method keeps_order () (out bool))
+        (method keep () (out void))
         (method sync_to_disk () (out bool)))))
   (stream-decls)
 
@@ -1110,6 +1112,7 @@
     ;; empty means "no private readers": every guard is exclusive, as before
     (member char rd_hex_path [512])
     (member char rd_data_path [512])
+    (member int rd_open)               ;; the number of this open (tl_rd_of)
     (member pthread_mutex_t page_list_access)
     (member pthread_mutex_t free_list_access)
     ;; the DBA watcher: one line per engine operation goes through this
@@ -1173,6 +1176,14 @@
   ;; nonzero once this thread's own pair could not be mapped (reader_ensure):
   ;; it reads through the canonical pair under the exclusive guard from then on
   (thread-local) (var int tl_rd_refused . 0)
+  ;; THE STORE A PAIR IS OF, by the number of its open (memory_reader_paths
+  ;; gives it one): a store closed and opened again in one process -- the same or
+  ;; another -- is not the one this thread's pair was opened over (1.1.0).
+  ;; Through 1.0.12 the pair mapped the files and followed them, those of the
+  ;; first store it met, whichever was open; over a closed store's image it
+  ;; would show that store's last moment for ever
+  (static) (var int rd_opens . 0)
+  (thread-local) (var int tl_rd_of . 0)
   ;; the next Streams constructed on this thread would LIKE to be shared;
   ;; the ctor consumes the flag and grants it only when it is safe to
   (thread-local) (var int tl_want_shared . 0)
@@ -1245,6 +1256,15 @@
     (if (!= tl_rd_hex nil) (return 1))
     (return (reader_open m)))
 
+  ;; another store's pair let go, and its refusal
+  (func reader_renew ((int now)) (out void)
+    (if (!= tl_rd_hex nil) (delete* tl_rd_hex))
+    (if (!= tl_rd_data nil) (delete* tl_rd_data))
+    (set tl_rd_hex nil)
+    (set tl_rd_data nil)
+    (set tl_rd_refused 0)
+    (set tl_rd_of now))
+
   ;; a shared guard is granted only to a read whose isolation writes
   ;; nothing: REPEATABLE READ and SERIALIZABLE stamp shared row locks as
   ;; they scan -- the lesson of the reverted first attempt at this -- so
@@ -1261,6 +1281,7 @@
     (if (and (== (-> tl_txn isolation_level) SNAPSHOT)
              (== ($ (-> tl_txn pointer) hash_key) nil))
         (return 0))
+    (if (!= tl_rd_of (-> m rd_open)) (reader_renew (-> m rd_open)))
     (return (reader_ensure m)))
 
   ;; which stream a READ goes through: the thread's private one under a
@@ -1457,7 +1478,10 @@
   ;; files live -- this is what turns the shared side ON
   (func memory_reader_paths ((Memory * m) (const char * hex) (const char * data)) (out void)
     (snprintf (-> m rd_hex_path) 512 "%s" hex)
-    (snprintf (-> m rd_data_path) 512 "%s" data))
+    (snprintf (-> m rd_data_path) 512 "%s" data)
+    ;; and the pairs that were opened over another store are not this one's
+    (set rd_opens (+ rd_opens 1))
+    (set (-> m rd_open) rd_opens))
 
   ;; ==================================================================
   ;; THE STORE IS IN THE WRITING MACHINE'S BYTE ORDER, and this is what
@@ -1489,6 +1513,11 @@
   ;; real consumers call it before memory_open: ziguratip's loadmemory and
   ;; cocolog's embedded open. The test binaries make their own stores in
   ;; /tmp with no directory to mark, and are unaffected.
+  ;;
+  ;; IT MAY SAY JOURNAL (1.1.0): the store's journal holds what its files do
+  ;; not have yet (StreamIO/storejournal.hpp), which is how a release that
+  ;; knows no journal is kept out until it has been written there. The journal
+  ;; says the order then, and its open refuses the other one.
   ;; ==================================================================
   (var const int64_t STORE_ORDER_MAGIC . 81985529216486895)   ;; 0x0123456789ABCDEF
 
@@ -1500,23 +1529,45 @@
         (if (!= (nth i a) (nth (- 7 i) b)) (return 0)))
       (return 1)))
 
+  ;; A MARK BESIDE A STORE, there after a stop (1.1.0): N bytes in the file at
+  ;; PATH, and its name in its directory, on the disk before this returns 1. A
+  ;; store whose page's mark a stop took would be read by a page it was not
+  ;; written on. 0 with errno where it could not be written
+  (func store_mark_write ((const char * path) (const void * bytes) (size_t n)) (out int)
+    (let ((FILE * f . #'(fopen path "wb")) (int e . 0) (char dir [640]) (int fd . -1))
+      (if (== f nil) (return 0))
+      (if (or (!= (fwrite bytes 1 n f) n) (or (!= 0 (fflush f)) (!= 0 (fsync (fileno f)))))
+          (set e (? (== errno 0) EIO errno)))
+      (if (and (!= 0 (fclose f)) (== e 0)) (set e (? (== errno 0) EIO errno)))
+      (if (!= e 0) (block (set errno e) (return 0)))
+      (snprintf dir 640 "%s" path)
+      (let ((char * slash . #'(strrchr dir 47)))     ;; '/'
+        (if (== slash nil) (snprintf dir 640 "%s" ".")
+          (if (== slash dir) (set (nth 1 dir) (cast char 0))
+            (set (cof slash) (cast char 0)))))
+      (set fd (open dir O_RDONLY))
+      (if (>= fd 0) (block (cast void (fsync fd)) (close fd)))
+      (return 1)))
+
   ;; 1 the store's order is this machine's, 0 it is not and ERR says why
   (func store_order_check ((const char * dir) (char * err) (size_t errcap)) (out int)
-    (let ((char path [640]) (FILE * f . nil) (int64_t seen . 0))
+    (let ((char path [640]) (FILE * f . nil) (int64_t seen . 0) (int64_t mine . STORE_ORDER_MAGIC)
+          (size_t got . 0))
       (snprintf path 640 "%s/byteorder.bin" dir)
       (set f (fopen path "rb"))
-      (if (== f nil)
+      (if (!= f nil)
           (block
-            ;; no mark yet: this open makes one, in this machine's order
-            (set f (fopen path "wb"))
-            (if (== f nil) (return 1))   ;; unmarkable is not unreadable
-            (let ((int64_t mine . STORE_ORDER_MAGIC))
-              (fwrite (cast (const void *) (aof mine)) 8 1 f))
-            (fclose f)
+            (set got (fread (cast (void *) (aof seen)) 1 8 f))
+            (fclose f)))
+      ;; no mark yet, or one a stop left empty, or of zeros, before its bytes
+      ;; were on the disk: this open makes it, in this machine's order.
+      ;; Unmarkable is not unreadable
+      (if (or (== got 0) (and (== got 8) (== seen 0)))
+          (block
+            (cast void (store_mark_write path (cast (const void *) (aof mine)) 8))
             (return 1)))
-      (let ((size_t got . #'(fread (cast (void *) (aof seen)) 8 1 f)))
-        (fclose f)
-        (if (!= got 1)
+      (block
+        (if (!= got 8)
             (block
               (if (and (!= err nil) (> errcap 0))
                   (snprintf err errcap
@@ -1524,6 +1575,15 @@
                             path))
               (return 0))))
       (if (== seen STORE_ORDER_MAGIC) (return 1))
+      ;; JOURNAL and a newline, or either mark with the other half written over it
+      (let ((const char * a . #'(cast (const char *) (aof seen)))
+            (const char * b . #'(cast (const char *) (aof mine)))
+            (const char * j . "JOURNAL")
+            (int i . 0))
+        (while (and (< i 8) (or (== (nth i a) (nth i b))
+                                (== (nth i a) (? (== i 7) (cast char 10) (nth i j)))))
+          (set i (+ i 1)))
+        (if (== i 8) (return 1)))
       (if (and (!= err nil) (> errcap 0))
           (if (== 1 (store_order_reversed seen))
               (snprintf err errcap
@@ -2478,13 +2538,55 @@
           (return)))
     (rollback_pointer_apply m p))
 
-  ;; data before hexmap, every durability point -- the hexmap is the claim,
-  ;; the data the substance
-  (func sync_disk ((Memory * m)) (out void)
+  ;; this thread moved a sequence since its last sync (seq_write)
+  (thread-local) (var int tl_drawn . 0)
+
+  ;; EVERYTHING WRITTEN IS ON THE DISK: what a promise is made with. Data before
+  ;; hexmap -- the hexmap is the claim, the data the substance. False where
+  ;; either file could not be put there, with errno saying why; through 1.0.12
+  ;; nobody asked, and a commit whose disk had refused it was a commit. THE
+  ;; FIRST REFUSAL ENDS IT: with a journal the two are one group, and asked
+  ;; again by the hexmap's sync the disk may take what the caller is told it
+  ;; refused
+  (func sync_disk ((Memory * m)) (out bool)
     ((-> (-> m hexmap_io) flush))
     ((-> (-> m data_io) flush))
-    ((-> (-> m data_io) sync_to_disk))
-    ((-> (-> m hexmap_io) sync_to_disk)))
+    (if (or (not ((-> (-> m data_io) sync_to_disk)))
+            (not ((-> (-> m hexmap_io) sync_to_disk))))
+        (return #f))
+    (set tl_drawn 0)
+    (return #t))
+
+  ;; WHAT FOLLOWS IS ON THE DISK NO EARLIER than what was written before it. A
+  ;; store with a journal keeps that order by itself (1.1.0, StreamIO/
+  ;; storejournal.hpp): after a stop it is what it was at one moment, all of it,
+  ;; and one commit is one sync where it was three of two files each
+  (func sync_order ((Memory * m)) (out void)
+    (if (and ((-> (-> m data_io) keeps_order)) ((-> (-> m hexmap_io) keeps_order)))
+        (return))
+    (cast void (sync_disk m)))
+
+  ;; a work outside any transaction is done, which nobody will commit: a TRUNCATE.
+  ;; It has made its syncs where the store keeps no order by itself
+  (func sync_done ((Memory * m)) (out void)
+    ((-> (-> m data_io) keep))
+    (if (and ((-> (-> m data_io) keeps_order)) ((-> (-> m hexmap_io) keeps_order)))
+        (cast void (sync_disk m))))
+
+  ;; the numbers this thread drew since its last sync, on the disk where a
+  ;; journal keeps them from the kernel: false where the disk refused them. Under
+  ;; the streams guard
+  (func drawn_sync ((Memory * m)) (out bool)
+    (if (or (== tl_drawn 0)
+            (not ((-> (-> m data_io) keeps_order))))
+        (return #t))
+    (return (sync_disk m)))
+
+  ;; the disk refused a commit, errno saying why
+  (func commit_refused () (out void)
+    (let ((char why [256]))
+      (snprintf why 256 "the commit could not be put on the disk (%s): roll back" (strerror errno))
+      (throw* (MemoryException why))))
 
   ;; A FRESH ID PER FRESH BEGIN, not per begin: a begin on a thread
   ;; whose transaction is STILL OPEN continues that transaction -- the
@@ -2693,10 +2795,16 @@
       ;; NOT a record reuse across begins -- the Transaction is
       ;; thread-local and outlives the Memory, so a kept pointer would
       ;; dangle into the previous store after a close and reopen.
+      ;; A NUMBER IT DREW IS PROMISED ALL THE SAME (1.1.0). A sequence is written
+      ;; in place, outside any transaction, and through 1.0.12 the kernel had it
+      ;; from that moment, so that a killed server handed no number out twice. A
+      ;; store with a journal keeps what it was told in a group alone
       (if (== (-> t ctx_head) nil)
           (block
             (block
               (letin* ((streams (Streams m)))
+                (if (not (drawn_sync m))
+                    (commit_refused))
                 (if (!= ($ (-> t pointer) hash_key) nil)
                     (free_pointer m (aof (-> t pointer))))
                 (set (-> t pointer) (pointer_null))
@@ -2732,9 +2840,17 @@
           ;; for here, a microsecond or none, and nobody draws meanwhile
           (let ((time_t commit_time . #'(version_time)))
             (clock_settle commit_time)
-            ;; the intention, on disk before any control block moves
+            ;; the intention, on disk before any control block moves. THIS IS
+            ;; THE COMMIT, and one the disk refuses (1.1.0) is none: the
+            ;; intention is taken back, every row is staged as it was, and the
+            ;; caller rolls back. Through 1.0.12 nobody asked
             (write_transaction m (-> t id) commit_time)
-            (sync_disk m)
+            (if (not (sync_disk m))
+                (let ((int e . errno))
+                  (write_transaction m (-> t id) (cast time_t 0))
+                  (sync_order m)
+                  (set errno e)
+                  (commit_refused)))
             ;; that sync made every log run written so far durable, the
             ;; merges' outputs among them: the runs they replace may go
             (log_after_sync m)
@@ -2757,10 +2873,10 @@
                 (stamp_successor m (aof (-> e ptr)))
                 (set e (-> e next))))
             (transaction_context_clear t)
-            (sync_disk m)
+            (sync_order m)
             ;; only then is the intention retired
             (write_transaction m (-> t id) (cast time_t 0))
-            (sync_disk m))))
+            (sync_order m))))
       ;; THE RECORD POINTER IS SPENT WITH THE TRANSACTION -- only the
       ;; read-only path nulled it, so after a writing commit the next
       ;; begin CONTINUED a committed-out transaction: its stages carried
@@ -2817,7 +2933,9 @@
           ;; blocks moved, and what a crash owes them is a longer argument
           ;; than this one.
           (if (== staged 1)
-              (sync_disk m))))
+              (sync_order m))
+          ;; and the numbers it drew, which a rollback does not give back
+          (cast void (drawn_sync m))))
       ;; a rolled back transaction is as over as a committed one, and
       ;; retired the same way, after its locks are gone
       (transaction_retire (-> t id))
@@ -4115,15 +4233,14 @@
         ;; rebuilds them over the survivors, as it rebuilds a tree.
         (if (!= dead nil)
             (if (== 1 (log_table_truncated m hash_key))
-                (sync_disk m)))
+                (sync_order m)))
         (while (!= dead nil)
           (free_pointer m (aof (-> dead ptr)))
           (set rows (+ rows 1))
           (let ((DeadList * spent . dead))
             (set dead (-> dead next))
             (delete* spent)))
-        ((-> (-> m hexmap_io) flush))
-        ((-> (-> m data_io) flush))
+        (sync_done m)
         (return rows))))
 
   ;; ==================================================================
@@ -7600,8 +7717,7 @@
         (if (and (== (-> idx is_dependent) 0)
                  (!= ($ (-> idx record_pointer) hash_key) nil))
             (bt_update_record idx))
-        ((-> (-> m hexmap_io) flush))
-        ((-> (-> m data_io) flush))
+        (sync_done m)
         (cast void 0))))
 
   ;; ==================================================================
@@ -9615,7 +9731,7 @@
                 (trunc_build t x)
                 (if (== (-> x building) 1) (set trees 1))))
             ;; what was built is on the disk before a root names it
-            (if (> n 0) (sync_disk m))
+            (if (> n 0) (sync_order m))
             ;; NOTHING BELOW ALLOCATES OR THROWS: each index is the old one
             ;; or the new one, and the rows are all there until every one is
             ;; the new
@@ -9637,7 +9753,7 @@
                             ;; (the tail's hint names the old root, and
                             ;; is passed by for it: bt_tail_append)
                             (set (-> (index_swap_slot idx) at) g_index_swaps)))))
-                  (sync_disk m)
+                  (sync_order m)
                   (for ((size_t i . 0)) (< i n) ((++ i))
                     (let ((TruncIndex * x . #'(nth i (-> t idxs)))
                           (BTreeIndex * idx . #'(-> x idx)))
@@ -9667,8 +9783,7 @@
                 (set ($ span size) (- (- end ($ span address)) CONTROL_SIZE))
                 (free_pointer m (aof span)))))
           (doomed_release m)
-          ((-> (-> m hexmap_io) flush))
-          ((-> (-> m data_io) flush))
+          (sync_done m)
           (cast void 0))
         (cast void 0))))
 
@@ -10062,6 +10177,11 @@
   (func seq_write ((Sequence * s) (SeqRow * row)) (out void)
     (letin* ((streams (Streams (-> s m))))
       (offline_update (-> s m) (cast (BaseTable *) row))
+      ;; a number that was handed out is not handed out again, though nothing
+      ;; was committed since: this thread's next commit or rollback puts it on
+      ;; the disk (drawn_sync), and a clean close where there is none
+      ((-> (-> (-> s m) data_io) keep))
+      (set tl_drawn 1)
       (cast void 0)))
 
   (func seq_current ((Sequence * s)) (out int64_t)

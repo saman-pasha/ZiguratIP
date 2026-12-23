@@ -22,12 +22,11 @@
 #include "engine.hpp"
 #include "filestream.hpp"
 #include "mapstream.hpp"
+#include "test-store.hpp"
 
 static Zigurat::binarystream* open_store (const char* path, bool fresh) {
   const std::ios_base::openmode mode = std::ios::in | std::ios::out | (fresh ? std::ios::trunc : (std::ios_base::openmode)0);
-  const char* env = getenv("STORE_MAP");
-  if (env && env[0] == '1') return new Zigurat::mapstream(std::string(path), mode);
-  return new Zigurat::filestream(std::string(path), mode);
+  return test_stream(path, mode);
 }
 
 static uint8_t ROW_KEY[20] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20 };

@@ -54,6 +54,7 @@
   (include <vector>)
   (include <pthread.h>)
   (include <unistd.h>)
+  (include <fcntl.h>)
   (include <time.h>)
   (include "../home/include/zexception.hpp")
   (include "../home/include/utility.hpp")

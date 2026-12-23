@@ -318,12 +318,11 @@ whole new version elsewhere and flipping the control block that adopts it, which
 is shadow paging and needs no log to recover -- but only if the writes land in
 the order they were made, and `flush()` alone gives no such promise.
 
-**What is still missing** is a log, and with it recovery from a torn write
-rather than from a reordered one: no replay, no checkpoint, no fsck. A `kill -9`
-between the two `fsync` calls of one commit is survivable now, and since 1.0.6
-one between any two writes (`MVCCS-cicili/README.md`, "A writer killed in the
-middle of a write"); a page half written by a machine that stopped is still
-not.
+**A log is there since 1.1.0**, with its replay and its checkpoint: a `kill -9`
+between any two writes is survivable since 1.0.6 (`MVCCS-cicili/README.md`, "A
+writer killed in the middle of a write"), and a machine that stops leaves what a
+kill leaves (the same file, "A machine that stops"). What is still missing is an
+fsck: a block the disk itself loses is found where it is read, or not at all.
 
 Also missing: `_offline_update` writes in place with no size check, which is
 safe only because everything that uses it writes a record of unchanged size.

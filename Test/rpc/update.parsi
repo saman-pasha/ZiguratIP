@@ -158,6 +158,18 @@ BEGIN
     RETURN found;
 END
 
+-- a row in a transaction of its own, which the caller's has no part in
+PROCEDURE updatetest::apart(p_id AS Long, p_name AS String, p_commit AS Long)
+RETURNS Long
+REQUIRES updatetest::counters
+BEGIN
+    TRANSACTION BEGIN
+        INSERT INTO updatetest::counters VALUES (p_id, p_name, 88, 0);
+        IF p_commit == 1 BEGIN TRANSACTION COMMIT; END
+    END
+    RETURN p_id;
+END
+
 -- the level before the transaction's first row and after it, two digits
 PROCEDURE updatetest::level_of()
 RETURNS Long

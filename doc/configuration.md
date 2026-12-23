@@ -103,6 +103,34 @@ and is marked, under 8192, and is refused under any other page until its page
 is written into `data/pagesize` by hand. Opened at a page it was not written
 at, a store would be rewritten, not read.
 
+## MEMORY/STORE_IO
+
+`MAP` (the default) maps the store's two files into memory; `FILE` reads and writes them
+through a buffer, slower, with no journal.
+
+## MEMORY/JOURNAL
+
+`TRUE` (the default with `STORE_IO: MAP`): a commit is written to `data/journal` and synced
+there, and the store's files are written from memory when 64 MB have gathered. The next
+start writes what the journal holds into them, whether the server was killed or its machine
+stopped, and has the store as it was at the last commit. The journal is part of the store:
+copy `data/` whole, with the server stopped.
+
+`FALSE` writes the files in place, as before 1.1.0. A machine that stops may then leave an
+index in pieces, which `TRUNCATE` puts right. A journal that is there is written into the
+files first, so one start with `FALSE` is also the way back to a release before 1.1.0, which
+refuses a store whose journal is not empty.
+
+`data/byteorder.bin` says `JOURNAL` while the journal holds what the files do not have. A
+store is refused where the three do not go together, and the message says what to do: the
+journal is gone, one of the files is gone, or the files were put back from a backup beside a
+journal that is not theirs (remove the journal then). Without the memory for an image of the
+files -- the kernel counts every page that may be written, `vm.overcommit_memory` 2 -- the
+store is opened as with `FALSE`, and a warning on the server's stderr says so.
+
+In the environment, `ZIGURATIP_JOURNAL=0` says `FALSE`, and `ZIGURATIP_JOURNAL_LIMIT` how
+many bytes gather, 65536 at the least.
+
 ## SERVER/TYPE
 
 Defines type of DBMS server, TCP or IPC (UNIXs only).

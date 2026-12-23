@@ -18,6 +18,19 @@ TRANSACTION ISOLATION LEVEL [ READ UNCOMMITTED | READ COMMITTED | REPEATABLE REA
 TRANSACTION ISOLATION LEVEL SNAPSHOT;
 ```
 
+## A transaction inside a transaction
+
+`TRANSACTION BEGIN ... END` runs its body on a thread of its own, in a transaction of its
+own, and waits for it (1.1.0: it did not compile before). The body commits with
+`TRANSACTION COMMIT;`, and what it committed stands whatever becomes of the caller's
+transaction: a log line that outlives a rollback, a number handed out once. What it did not
+commit is rolled back as the body is left, by its end or by an exception, and an exception
+is thrown again where the `TRANSACTION BEGIN` stands.
+
+The two are different transactions. The body does not see the caller's uncommitted rows;
+and where it wants a row that the caller has written it waits for its own caller, and gives
+up after `lock_wait_timeout_ms`.
+
 ## Procedures called over the binary protocol
 
 `TRANSACTION/MODE` in `ziguratip.conf` is `NON-AUTOCOMMIT` by default, and

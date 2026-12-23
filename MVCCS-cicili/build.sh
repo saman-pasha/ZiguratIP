@@ -283,3 +283,24 @@ MVCCS_LOG_INDEX=0 MVCCS_DEFER_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/range_che
   -L"$LIBDIR" -lMVCCS -lCore -lStreamIO -lpthread -Wl,-rpath,"$LIBDIR"
 LD_LIBRARY_PATH="$LIBDIR" "$HERE/kill_check"
 MVCCS_LOG_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/kill_check" delete mixed rollback page twice-delete
+
+# THE STORE AS THE SERVER AND COCOLOG OPEN IT (1.1.0): mapped, with a journal
+# under it (../StreamIO/storejournal.hpp). Every check above once more over one,
+# STORE_MAP=2, and with a checkpoint every 256 KB, which then fall in the middle
+# of a transaction.
+for knob in A=1 ZIGURATIP_JOURNAL_LIMIT=262144; do
+  for check in consumer_test defer_check log_check tail_check vacuum_check update_check range_check; do
+    env STORE_MAP=2 $knob LD_LIBRARY_PATH="$LIBDIR" "$HERE/$check"
+  done
+done
+env STORE_MAP=2 LD_LIBRARY_PATH="$LIBDIR" "$HERE/contention_test"
+
+# A MACHINE THAT STOPS AT EVERY WRITE IT MAKES: what its disk could hold is made
+# up by the dice for a stop at each call to the three files, and what the next
+# process finds there is the last commit that returned, or the one under way.
+# A disk that refuses, and what a process keeps in memory and leaves behind.
+"$CXX" -O3 -std=c++17 -rdynamic "$HERE/journal-check.cpp" -o "$HERE/journal_check" \
+  -I"$HERE" -I"$INCDIR" \
+  -L"$LIBDIR" -lMVCCS -lCore -lStreamIO -lpthread -ldl -Wl,-rpath,"$LIBDIR"
+LD_LIBRARY_PATH="$LIBDIR" "$HERE/journal_check"
+MVCCS_LOG_INDEX=0 JOURNAL_SEED=12 LD_LIBRARY_PATH="$LIBDIR" "$HERE/journal_check" stops

@@ -65,6 +65,8 @@
 #include "textstream.hpp"
 #include <iostream>
 #include <utility>
+#include <exception>   // TRANSACTION BEGIN's body is a thread of its own, and what it
+#include <thread>      // throws is carried out of it: neither was included before 1.1.0
 
 // the engine's key rules, exported -- see engine.cicili beside them
 int64_t engine_text_key  (const char * s, size_t n);

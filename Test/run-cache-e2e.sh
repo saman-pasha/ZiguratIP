@@ -179,7 +179,7 @@ for MODE in $MODES; do
   stop_server
   if [ -n "$REFUSE" ]; then
     start "$MODE" "$REFUSE"
-    "$PROBE" refused "$ZPORT" "$WORK/refuse" > "$WORK/refused.txt" 2>&1 || STATUS=1
+    "$PROBE" refused "$ZPORT" "$WORK/refuse" "$HPORT" > "$WORK/refused.txt" 2>&1 || STATUS=1
     sed 's/^/  /' "$WORK/refused.txt"
     check "     and the server goes on" "up" "$(alive)"
     stop_server

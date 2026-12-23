@@ -2,6 +2,7 @@
 #ifndef __MAPBUF_HPP__
 #define __MAPBUF_HPP__
 
+#include "storebuf.hpp"
 #include <streambuf>
 #include <string>
 #include <cstdint>
@@ -89,7 +90,7 @@ namespace Zigurat
   //
   // Durability is sync_to_disk: msync of the written range, then fsync.
   // POSIX only; the server opens a filestream elsewhere.
-  class mapbuf : public std::streambuf
+  class mapbuf : public storebuf
   {
   public:
     // bytes of address space mapped ahead of the file's end
@@ -112,19 +113,19 @@ namespace Zigurat
     // trunc: emptied first. Null when the file cannot be opened or mapped,
     // with errno saying why (ENOMEM where the address space was refused).
     mapbuf* open(const std::string& path, std::ios_base::openmode mode);
-    mapbuf* close();
-    bool is_open() const { return this->_fd >= 0; }
+    mapbuf* close() override;
+    bool is_open() const override { return this->_fd >= 0; }
     bool writable() const { return this->_writable; }
 
     // the file's current length (a reader's view is refreshed first)
     std::streamsize size();
-    bool sync_to_disk();
+    bool sync_to_disk() override;
 
     // A WRITER'S ROOM IS MADE BEFORE ITS WRITES (1.0.3): the mapping widened
     // to cover LENGTH, the file and its length untouched, so a write up to
     // LENGTH after a true answer cannot fail for want of address space, and
     // a false one changes nothing. False for a reader.
-    bool make_room(std::streamsize);
+    bool make_room(std::streamsize) override;
 
   protected:
     pos_type seekoff(off_type, std::ios_base::seekdir,

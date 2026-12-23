@@ -229,8 +229,9 @@ The script starts nothing; it compiles with `parsi` and exits.
 ```
 
 It prints what it loaded, then listens on **2160** and **2190**. Leave it
-running. It writes `home/data/hexmap` and `home/data/data` on first use and
-keeps them between restarts.
+running. It writes `home/data/hexmap`, `home/data/data` and their journal,
+`home/data/journal`, on first use and keeps them between restarts: the three
+belong together, in a copy and in a backup.
 
 ### 6. Seed and browse
 
@@ -1050,9 +1051,21 @@ suite passes. Some things are known to be incomplete:
   is built again from its table's rows; the server says so as it starts
   (`Indexes rebuilt: 2 table(s), whose writer was killed`). Through 1.0.5 one
   kill in sixty of a process that did nothing but write left an index off its
-  table until a `TRUNCATE`. A machine that stops is another matter: a commit
-  that returned is on the disk, but an index may be left in pieces with nothing
-  to say so, and `TRUNCATE` puts it right (MVCCS-cicili/README.md, 1.0.6).
+  table until a `TRUNCATE` (MVCCS-cicili/README.md, 1.0.6).
+- **A machine that stops leaves the store as it was at its last commit (1.1.0).** A power
+  cut, a kernel that dies: through 1.0.12 the kernel had written what pages of the store
+  it liked, and an index could be left in pieces with nothing to say so. A commit is now
+  one write and one sync of a journal, `home/data/journal`, which the next start writes
+  into the store's files before anything reads them; commits are about twice as fast for
+  it, one sync where there were six. A commit the disk refuses -- it is full -- is refused
+  to the client, where it was said to be kept, and a page whose commit was refused is a
+  500. A release before this one refuses a store whose journal still holds commits (start
+  1.1.0 once with `MEMORY/JOURNAL: FALSE` to go back), and so does a second server on the
+  same home; and a journal beside files that are not its own, a backup's put back over
+  them, is refused with what to do about it. `TRANSACTION BEGIN ... END` compiles, which it
+  never did: what its body did not commit is rolled back as it is left, and what it throws
+  is thrown where it stands. Objects compiled for 1.0.12 run as they are
+  (MVCCS-cicili/README.md, 1.1.0; doc/configuration.md, `MEMORY/JOURNAL`).
 - **A `WHERE` says the same by a key and without one (1.0.12).** Through 1.0.11 it did
   not always. An `OR` below a composite key's first column opened a walk for each of
   its sides, and a row that both held came twice, to a `SUM` and to an `UPDATE` alike.

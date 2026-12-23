@@ -2,9 +2,11 @@
 #include "globals.hpp"
 #include "filestream.hpp"
 #include "mapstream.hpp"
+#include "storejournal.hpp"
 #include "engine.hpp"
 #include "configuration.hpp"
 #include "shared.cpp"
+#include <cerrno>
 #include <ctime>
 #include <cstring>
 #include <fstream>
@@ -97,9 +99,8 @@ static std::string store_page_shown(const std::string& text)
 
 static void store_page_mark(const std::string& path, size_t page)
 {
-  std::ofstream mark(path, std::ios::out | std::ios::trunc);
-  mark << page << std::endl;
-  if (!mark.good())
+  const std::string text = std::to_string(page) + "\n";
+  if (store_mark_write(path.c_str(), text.data(), text.size()) == 0)
     throw ZiguratIPException("cannot write the store's page mark '" + path + "'; a store whose "
                              "page is not written down cannot be reopened safely");
 }
@@ -196,6 +197,55 @@ void load_memory(const Configuration &conf)
   const std::string hexmap_path = home_path + "data/hexmap";
   const std::string data_path = home_path + "data/data";
 
+  bool mapped = true;
+  if (conf.get("/MEMORY/STORE_IO", value)) {
+    value = Utility::to_upper(Utility::trim(value));
+    if (value == "MAP") mapped = true;
+    else if (value == "FILE") mapped = false;
+    else throw ZiguratIPException("invalid value for '/MEMORY/STORE_IO'");
+  }
+  bool journalled = mapped;
+  if (conf.get("/MEMORY/JOURNAL", value)) {
+    value = Utility::to_upper(Utility::trim(value));
+    if (value == "TRUE") {
+      if (!mapped) throw ZiguratIPException("'/MEMORY/JOURNAL: TRUE' needs '/MEMORY/STORE_IO: MAP'");
+    } else if (value == "FALSE") {
+      journalled = false;
+    } else {
+      throw ZiguratIPException("invalid value for '/MEMORY/JOURNAL'");
+    }
+  }
+
+  // AND THE STORE'S BYTE ORDER IS THIS MACHINE'S, checked before a byte of
+  // it is parsed. The store is written in host order (filestream and
+  // mapstream are hbostream; only the protocol is normalised), so one
+  // carried from a machine of the other kind would open on its byte-array
+  // page keys and then read every int64 reversed. Refused by name instead.
+  {
+    char order_err[512] = { 0 };
+    const std::string store_dir = home_path + "data";
+    if (!store_order_check(store_dir.c_str(), order_err, sizeof order_err))
+      throw ZiguratIPException(order_err);
+  }
+
+  // THE STORE'S JOURNAL (1.1.0, StreamIO/storejournal.hpp), before anything is
+  // asked of its files: what they do not have yet of the last server's commits is
+  // written there first, whether it was killed or its machine stopped. One that
+  // says nothing of its own and finds a journal writes that out all the same.
+  // RESET_MODE empties all three; a journal that holds commits beside files that are
+  // gone, or are not its own, is refused.
+  {
+    const std::string files[2] = { hexmap_path, data_path };
+    storejournal::refusal refused;
+    if (!storejournal::open(home_path + "data/journal", files, home_path + "data/byteorder.bin",
+			    Globals::reset_mode() ? storejournal::emptied : storejournal::kept, journalled, refused)) {
+      const char* what = refused.file == 0 ? "hexmap" : refused.file == 1 ? "data file" : "journal";
+      throw ZiguratIPException("cannot open the store in '" + home_path + "data': " +
+			       (refused.why.empty() ? std::string("its ") + what + ": " + std::strerror(refused.error) : refused.why));
+    }
+    if (!refused.why.empty()) std::cerr << "Warning: " << refused.why << std::endl;
+  }
+
   // Opening in|out requires the file to already exist, so without this a first
   // run with RESET_MODE FALSE would refuse to start on an empty install. An
   // empty store is a valid one: it initialises to zero pages.
@@ -223,13 +273,6 @@ void load_memory(const Configuration &conf)
   const std::ios_base::openmode store_mode = std::ios::in | std::ios::out | std::ios::binary |
     (Globals::reset_mode() ? std::ios::trunc : (std::ios_base::openmode)0);
 
-  bool mapped = true;
-  if (conf.get("/MEMORY/STORE_IO", value)) {
-    value = Utility::to_upper(Utility::trim(value));
-    if (value == "MAP") mapped = true;
-    else if (value == "FILE") mapped = false;
-    else throw ZiguratIPException("invalid value for '/MEMORY/STORE_IO'");
-  }
   if (mapped) {
     memory_hexmap_map.open(hexmap_path, store_mode);
     memory_data_map.open(data_path, store_mode);
@@ -250,6 +293,7 @@ void load_memory(const Configuration &conf)
     memory_data_stream = &memory_data_file;
   }
   std::cout << "Store I/O: '" << (mapped ? "MAP" : "FILE") << "'" << std::endl;
+  std::cout << "Store journal: " << (!memory_data_stream->keeps_order() ? "off" : "on, '" + home_path + "data/journal'") << std::endl;
 
   std::cout << "Hexmap file: '" << hexmap_path << "'" << std::endl;
   std::cout << "Data file: '" << data_path << "'" << std::endl;
@@ -259,18 +303,6 @@ void load_memory(const Configuration &conf)
   // that is what engine-compat.hpp's Globals::memory() forwards to --
   // and each table attaches its own indexes on first touch, so nothing
   // here wires a catalogue index the way the old engine did.
-  // AND THE STORE'S BYTE ORDER IS THIS MACHINE'S, checked before a byte of
-  // it is parsed. The store is written in host order (filestream and
-  // mapstream are hbostream; only the protocol is normalised), so one
-  // carried from a machine of the other kind would open on its byte-array
-  // page keys and then read every int64 reversed. Refused by name instead.
-  {
-    char order_err[512] = { 0 };
-    const std::string store_dir = home_path + "data";
-    if (!store_order_check(store_dir.c_str(), order_err, sizeof order_err))
-      throw ZiguratIPException(order_err);
-  }
-
   memory_page_size = store_page_settle(home_path + "data", store_fresh, configured_page);
   std::cout << "Memory page size: '" << memory_page_size << "'";
   if (memory_page_size != configured_page)

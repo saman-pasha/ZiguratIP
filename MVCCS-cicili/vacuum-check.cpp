@@ -39,6 +39,7 @@
 #include "bufferstream.hpp"
 #include "filestream.hpp"
 #include "mapstream.hpp"
+#include "test-store.hpp"
 
 // ---- an allocation refused, the Nth after refuse_from is set ----------------
 static thread_local long refuse_at = 0;      // 0: none refused
@@ -55,9 +56,7 @@ void operator delete (void* p, size_t) noexcept { free(p); }
 static std::string HEX, DAT;
 static Zigurat::binarystream* open_store (const std::string& path, bool fresh) {
   const std::ios_base::openmode mode = std::ios::in | std::ios::out | (fresh ? std::ios::trunc : (std::ios_base::openmode)0);
-  const char* env = getenv("STORE_MAP");
-  if (env && env[0] == '1') return new Zigurat::mapstream(path, mode);
-  return new Zigurat::filestream(path, mode);
+  return test_stream(path, mode);
 }
 
 static uint8_t ROW_KEY[20] = { 2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,41 };
@@ -453,7 +452,7 @@ static void waited_for () {
 // and the streams go to them in between
 static void one_waits () {
   fresh(0); std::atomic<int> arrived(0), has(0), left(0); std::atomic<long> both(0);
-  const char* mapped = getenv("STORE_MAP"); const int ROUNDS = mapped && mapped[0] == '1' ? 200 : 100;
+  const int ROUNDS = mapped_store() ? 200 : 100;
   std::vector<Row> rows;
   for (int k = 0; k < ROUNDS; k += 100) { begin_transaction(g_m); for (int i = 0; i < 100; i++) rows.push_back(insert(1, k + i, 1)); commit_transaction(g_m); }
   auto writer = [&] (int me) {
@@ -706,7 +705,7 @@ static void refused () {
   commit_transaction(g_m);
   long refusals = 0, broken = 0, put = 0, had = pages();
   // over a file, whose commits wait for the disk, every fifth of them
-  const char* mapped = getenv("STORE_MAP"); const long by = mapped && mapped[0] == '1' ? 1 : 5;
+  const long by = mapped_store() ? 1 : 5;
   for (long n = 1; n <= asks + 5; n += by) {
     if (n % 4 == 1) { begin_transaction(g_m); insert(3, 20000 + put++, 1); commit_transaction(g_m); }
     begin_transaction(g_m);
@@ -739,7 +738,7 @@ static void refused () {
 // freed, a run or a tree left whole on the disk, would answer the new rows
 // by the old ones' keys.
 static void refused_then_opened () {
-  const char* mapped = getenv("STORE_MAP"); const long by = mapped && mapped[0] == '1' ? 1 : 7;
+  const long by = mapped_store() ? 1 : 7;
   auto child = [] (auto f) { fflush(stdout); pid_t p = fork(); if (p == 0) { failures = 0; long r = f(); fflush(stdout); _exit((int)r); } int st; waitpid(p, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : 200; };
   long wrong = 0, n = 1, last = 0;
   for (; n < 2000 && last == 0; n += by) {
@@ -779,7 +778,7 @@ static void refused_then_opened () {
 // a commit refused memory while it carries a merge of the plain index's runs:
 // the merge is given up, and the index is short of nothing
 static void refused_merge () {
-  const char* mapped = getenv("STORE_MAP"); const long by = mapped && mapped[0] == '1' ? 1 : 3;
+  const long by = mapped_store() ? 1 : 3;
   long wrong = 0, last = 0;
   for (long n = 1; n < 2000 && last == 0; n += by) {
     fflush(stdout); pid_t p = fork();
@@ -832,6 +831,8 @@ static void damaged () {
   by_each("11. a scan steps over a chunk that is no record", 37);
   vacuum();
   by_each("11. and so does a vacuum", 37);
+  // the next process's now, which a store with a journal is once it is closed
+  if (journalled()) Zigurat::storejournal::close(HEX);
   pid_t p = fork();
   if (p == 0) {
     failures = 0; open_all(false);

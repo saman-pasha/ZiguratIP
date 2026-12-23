@@ -19,3 +19,4 @@ vacuum_check
 kill_check
 update_check
 range_check
+journal_check

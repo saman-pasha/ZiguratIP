@@ -268,7 +268,15 @@ void zeytun_handler (binarystream* client, HTTPRequest* request, HTTPResponse* r
       file.close();
     }
 
-    scope.commit();
+    // A COMMIT THAT IS REFUSED IS NO PAGE. What the page wrote is not there, so what it
+    // said is not sent: a full disk's visitor was told 200, and the page, and then why
+    // (1.1.0)
+    try {
+      scope.commit();
+    } catch (const std::exception& refused) {
+      std::cout << "Zeytun: the commit of '" << path << "' was refused: " << refused.what() << std::endl;
+      throw HTTPException("500 Internal Server Error");
+    }
     response->flush(true);
 
     std::cout << "Response Ends " << std::this_thread::get_id()

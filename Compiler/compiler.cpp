@@ -701,14 +701,24 @@ namespace Zigurat
     } else if (ast.args[0].token.value == "ROLLBACK") {
       code << tab << "Globals::memory()->rollback_transaction();" << std::endl;
     } else if (ast.args[0].token.value == "BODY") {
+      // A transaction of its own is a thread of its own. WHAT IT DID NOT COMMIT IS
+      // TAKEN BACK as the body is left, by its end, a RETURN or an exception; and
+      // the exception is the procedure's, thrown again where the clause stands
+      // (1.1.0). It left the thread, which ends a server; and rows nobody would
+      // ever commit stayed locked
       std::string obj = "o_" + std::to_string(std::rand());
+      code << tab << "std::exception_ptr threw_" << obj << ";" << std::endl;
       code << tab << "std::thread " << obj << "([&] () {" << std::endl;
+      code << tab << "struct ended { ~ended() { try { Globals::memory()->rollback_transaction(); } catch (...) { } } } ended_" << obj << ";" << std::endl;
+      code << tab << "try {" << std::endl;
       code << tab << TAB1 << "Globals::memory()->begin_transaction();" << std::endl;
       for (const Expression& expr : ast.args[0].args) {
 	this->_clause(expr, code, lvl + 1);
       }
+      code << tab << "} catch (...) { threw_" << obj << " = std::current_exception(); }" << std::endl;
       code << tab << "});" << std::endl;
       code << tab << obj << ".join();" << std::endl;
+      code << tab << "if (threw_" << obj << ") std::rethrow_exception(threw_" << obj << ");" << std::endl;
     } else if (ast.args[0].token.value == "ISOLATION") {
       // The engine keeps the transaction thread-local behind the library
       // boundary, so the level is set through a free function; the enum's
