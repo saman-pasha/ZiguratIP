@@ -23,18 +23,19 @@ LibraryPool            library_pool;
 // those that were being written are rebuilt here, before anybody can ask.
 //
 // GLOBAL has every object loaded by now. The other two modes load one when it
-// is wanted, which is too late, so all are loaded for this, and stay loaded:
-// the engine knows an index by its address in its object.
+// is wanted, which is too late, so all are loaded for this, and closed after
+// it: the engine keeps nothing of a table's object once its index is rebuilt.
 static void mend_store()
 {
   if (!memory_cut(globals_memory())) return;
+  std::vector<LibraryLoader::handle_t> opened;
 #if !defined(_WIN32) && !defined(_WIN64)
   if (library_cache_mode != LibraryPool::GLOBAL) {
     if (DIR* dir = opendir(library_path.c_str())) {
       while (struct dirent* e = readdir(dir)) {
         const std::string name = e->d_name;
         if (name.size() > 6 && name.compare(0, 3, "lib") == 0 && name.compare(name.size() - 3, 3, ".so") == 0)
-          LibraryLoader::handle(library_path + "/" + name);
+          opened.push_back(LibraryLoader::handle(library_path + "/" + name));
       }
       closedir(dir);
     }
@@ -42,6 +43,10 @@ static void mend_store()
 #endif
   const int64_t tables = tables_mend(globals_memory());
   std::cout << "Indexes rebuilt: " << tables << " table(s), whose writer was killed" << std::endl;
+  while (!opened.empty()) {
+    LibraryLoader::close(opened.back());
+    opened.pop_back();
+  }
 }
 
 void load_library(const Configuration &config)

@@ -212,6 +212,13 @@ for knob in "" MVCCS_LOG_MERGE=0 MVCCS_LOG_INDEX=0; do
   env $knob LD_LIBRARY_PATH="$LIBDIR" "$HERE/log_check" pace
   env $knob LD_LIBRARY_PATH="$LIBDIR" "$HERE/log_check" pacereopen
 done
+# AN INDEX'S STRUCT COMES AND GOES (1.0.8): a table whose compiled object is
+# closed after every transaction and opened at another address, or where
+# another table's stood; and a new store's first callers, all at one moment
+for knob in "" MVCCS_LOG_INDEX=0 STORE_MAP=1; do
+  env $knob LD_LIBRARY_PATH="$LIBDIR" "$HERE/log_check" objects
+  env $knob LD_LIBRARY_PATH="$LIBDIR" "$HERE/log_check" attach
+done
 
 # THE TAIL APPEND, and the split that counts its upper half. A key above
 # every key goes where the last one went while the hint recorded there

@@ -110,6 +110,9 @@ namespace
 	if (globals_memory() && !this->_committed) rollback_transaction(globals_memory());
       } catch (...) {
       }
+      // the request's transaction has ended, and the page is gone: what NONE
+      // opened for them is closed, however the request went
+      library_pool.release();
 
       Session::RELEASE();
       Globals::clear_peer();
@@ -225,8 +228,6 @@ void zeytun_handler (binarystream* client, HTTPRequest* request, HTTPResponse* r
 	require_objects(handle);
       } catch (const ZiguratException& refused) {
 	std::cout << "Zeytun: refusing '" << name << "': " << refused.message() << std::endl;
-	// NONE closes; a cache keeps what it cached -- see loadzigurat.cpp
-	if (library_cache_mode == LibraryPool::NONE) library_pool.close(handle);
 	throw HTTPException("403 Forbidden");
       }
 
@@ -236,11 +237,11 @@ void zeytun_handler (binarystream* client, HTTPRequest* request, HTTPResponse* r
       if (!new_sym || !del_sym)
 	throw HTTPException("404 Not Found");
 
-      auto page = new_sym(client, *request, *response);
+      // deleted by its own object however it leaves: a page that threw was
+      // never deleted at all
+      std::unique_ptr<BasePage, DELETE_PAGE> page(new_sym(client, *request, *response), del_sym);
       page->PAGE_LOAD();
-      del_sym(page);
-
-      if (library_cache_mode == LibraryPool::NONE) library_pool.close(handle);
+      page.reset();
 
     } else {
 

@@ -14,11 +14,11 @@ See also: [Data Types](datatypes.md), [Expression](expression.md)
 
 ## GLOBAL
 
-If LIBRARY/GLOBAL_CACHE_MODE config be TRUE, Variable is defined globally across all sessions and alive during ziguratip process life time.
+If LIBRARY/CACHE_MODE is GLOBAL, the default, Variable is defined globally across all sessions and alive during ziguratip process life time.
 
 ## SESSION LOCAL
 
-If LIBRARY/GLOBAL_CACHE_MODE or LIBRARY/LOCAL_CACHE_MODE configs be TRUE , Variable is defined locally during session life time.
+If LIBRARY/CACHE_MODE is GLOBAL or LOCAL, Variable is defined locally during session life time.
 
 ## Example
 

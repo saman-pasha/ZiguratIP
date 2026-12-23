@@ -1,4 +1,5 @@
 #include "librarypool.hpp"
+#include <algorithm>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -30,6 +31,12 @@ namespace Zigurat
     return local_symbols;
   }
   
+  std::vector<LibraryLoader::handle_t>& LibraryPool::_open_handles()
+  {
+    static thread_local std::vector<LibraryLoader::handle_t> open_handles;
+    return open_handles;
+  }
+
   void LibraryPool::load_path(std::string path)
   {
     if (this->_cache_mode == CacheMode::GLOBAL) {
@@ -59,6 +66,7 @@ namespace Zigurat
   {
     if (this->_cache_mode == CacheMode::GLOBAL) {
 
+      std::lock_guard<std::mutex> lock(this->_global_access);
       typename HandlesMap::iterator iter = this->_global_handles.find(path); 
       if (iter != this->_global_handles.end()) {
 	return iter->second;
@@ -81,13 +89,23 @@ namespace Zigurat
 
     }
 
-    return LibraryLoader::handle(path);
+    // its place in the list first, so that nothing is opened and not listed
+    std::vector<LibraryLoader::handle_t>& open = this->_open_handles();
+    open.reserve(open.size() + 1);
+    const LibraryLoader::handle_t handle = LibraryLoader::handle(path);
+    // open already: one reference is enough, however often a transaction calls
+    if (std::find(open.begin(), open.end(), handle) != open.end())
+      LibraryLoader::close(handle);
+    else
+      open.push_back(handle);
+    return handle;
   }
 
   LibraryLoader::symbol_t LibraryPool::symbol(LibraryLoader::handle_t handle, std::string sym_name)
   {
     if (this->_cache_mode == CacheMode::GLOBAL) {
-    
+
+      std::lock_guard<std::mutex> lock(this->_global_access);
       auto pair_iter = this->_global_symbols.equal_range(handle); 
       for (auto iter = pair_iter.first; iter != pair_iter.second; iter++) {
 	if (iter->second.first == sym_name) {
@@ -118,9 +136,17 @@ namespace Zigurat
     return LibraryLoader::symbol(handle, sym_name);
   }
 
-  void LibraryPool::close(LibraryLoader::handle_t handle)
+  void LibraryPool::release()
   {
-    return LibraryLoader::close(handle);
+    if (this->_cache_mode != CacheMode::NONE) return;
+    // out of the list before the first is closed: an object's own statics are
+    // destroyed by it
+    std::vector<LibraryLoader::handle_t> open;
+    open.swap(this->_open_handles());
+    while (!open.empty()) {
+      LibraryLoader::close(open.back());
+      open.pop_back();
+    }
   }
 
   LibraryPool::~LibraryPool()

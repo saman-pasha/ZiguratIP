@@ -234,6 +234,10 @@ size_t engine_transaction_id (Memory * m);
 // the id this thread's transaction has or last had, 0 if never -- and it
 // NEVER stages, where engine_transaction_id opens one to have an id to give
 size_t engine_transaction_peek (Memory * m);
+// 1 while this thread's transaction holds a row, a lock or a queued index
+// entry: what a server asks before it closes a compiled object the
+// transaction called. It never stages
+int engine_transaction_holds ();
 void engine_isolate (Memory * m, IsolationLevel level);
 void engine_set_autocommit (Memory * m, int64_t v);
 int64_t engine_autocommit ();

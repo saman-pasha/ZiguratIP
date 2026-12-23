@@ -4810,16 +4810,23 @@
           (int fresh . 0))
       (set ($ sc idx) idx)
       (set ($ sc found) 0)
+      ;; THE ROW IS LOOKED FOR AND WRITTEN IN ONE HOLD OF THE GUARD (1.0.8).
+      ;; Through 1.0.7 the hold ended with the look, and a store that met an
+      ;; index for the first time wrote its row through the canonical pair
+      ;; beside whatever else was reading and writing there: two of a new
+      ;; store's first callers at one moment, and now and then the hexmap
+      ;; ended inside a page, a link led nowhere, or a row was not there
+      (set tl_want_shared 0)
       (letin* ((streams (Streams (-> idx m))))
         (cursor_walk (-> idx m) INDICES_HASHKEY (aof streams)
                      (cast (void *) (aof sc)) bt_select_cb)
+        ;; not recording a hit left the original catalogue re-inserting
+        ;; its own row on every restart; same rule here
+        (if (== ($ sc found) 0)
+            (block
+              (bt_insert_record idx)
+              (set fresh 1)))
         (cast void 0))
-      ;; not recording a hit left the original catalogue re-inserting
-      ;; its own row on every restart; same rule here
-      (if (== ($ sc found) 0)
-          (block
-            (bt_insert_record idx)
-            (set fresh 1)))
       ;; a tree or a log, and the entries moved across when the store
       ;; kept it as the other
       (log_select idx)
@@ -5112,9 +5119,12 @@
   ;;
   ;; So the moves are counted, and each index keeps the count at its last
   ;; one: an entry queued, or a mark made, before that is passed by.
-  ;; Written under the exclusive guard, and read under it.
+  ;; Written under the exclusive guard, and read under it. An index is told
+  ;; by its store and its own key, not by its struct's address, which another
+  ;; index's may have next ("AN INDEX'S STRUCT COMES AND GOES").
   (struct IdxSwap
-    (member const BTreeIndex * idx)
+    (member const Memory * m)
+    (member const uint8_t * key)
     (member int64_t at))
   (@define (code "idxswaps_t std::vector<IdxSwap>"))
   (var idxswaps_t * index_swaps . nil)
@@ -5124,10 +5134,12 @@
   (func index_swap_slot ((const BTreeIndex * idx)) (out IdxSwap *)
     (if (== index_swaps nil) (set index_swaps (new* idxswaps_t)))
     (for ((size_t i . 0)) (< i ((-> index_swaps size))) ((++ i))
-      (if (== ($ (nth i (cof index_swaps)) idx) idx)
+      (if (and (== ($ (nth i (cof index_swaps)) key) (-> idx hash_key))
+               (== ($ (nth i (cof index_swaps)) m) (-> idx m)))
           (return (aof (nth i (cof index_swaps))))))
     (let ((IdxSwap fresh))
-      (set ($ fresh idx) idx)
+      (set ($ fresh m) (-> idx m))
+      (set ($ fresh key) (-> idx hash_key))
       (set ($ fresh at) 0)
       ((-> index_swaps push_back) fresh))
     (return (aof (nth (- ((-> index_swaps size)) 1) (cof index_swaps)))))
@@ -5136,7 +5148,8 @@
   (func index_swapped_since ((const BTreeIndex * idx) (int64_t swaps)) (out int)
     (if (or (== swaps g_index_swaps) (== index_swaps nil)) (return 0))
     (for ((size_t i . 0)) (< i ((-> index_swaps size))) ((++ i))
-      (if (== ($ (nth i (cof index_swaps)) idx) idx)
+      (if (and (== ($ (nth i (cof index_swaps)) key) (-> idx hash_key))
+               (== ($ (nth i (cof index_swaps)) m) (-> idx m)))
           (return (? (> ($ (nth i (cof index_swaps)) at) swaps) 1 0))))
     (return 0))
   (thread-local) (var idxpending_t * tl_pending . nil)
@@ -5276,6 +5289,19 @@
   ;; records wait for a sync before they may be freed, and the merges under
   ;; way, by the tier they merge
   ;;
+  ;; AN INDEX'S STRUCT COMES AND GOES (1.0.8), and its directory stays. The
+  ;; BTreeIndex is a static of the compiled object that has the table, and a
+  ;; server set to LIBRARY/CACHE_MODE: NONE closes an object once the
+  ;; transaction that called it has ended; asked again, the object may stand at
+  ;; another address, or another table's at its. So the directory is the STORE's
+  ;; and the INDEX's, told by both, and holds nothing of the struct: the index's
+  ;; key and the table's, interned for the process. Through 1.0.7 it was found by
+  ;; the struct's address and kept it. A struct loaded elsewhere got a second
+  ;; directory of the same log, whose load gives back every record the first one
+  ;; still means to; one loaded where another index's had stood got that index's
+  ;; directory, and wrote its entries there; and every commit read the address of
+  ;; an object that was gone.
+  ;;
   ;; THE RELEASED RUNS ARE LINKED, not listed by their records' addresses
   ;; (1.0.5): letting a run go asks for no memory. It is done after the head
   ;; that replaces the run is on the disk, and by a cursor's hold on its way
@@ -5283,7 +5309,8 @@
   ;; the run that named it replaced was replaced itself, the next open took
   ;; it for whole and answered rows by keys they never had.
   (struct LogIndex
-    (member BTreeIndex * idx)
+    (member const uint8_t * index_key)
+    (member const uint8_t * table_key)
     (member Memory * m)
     (member const uint8_t * key)
     (member int64_t next_id)
@@ -5293,9 +5320,9 @@
     (member LogPend * pending [64]))
   (@define (code "logindexes_t std::vector<LogIndex *>"))
 
-  ;; every log index of the process, found by its BTreeIndex: the tree's
-  ;; own struct is laid out in every compiled object that holds one, so
-  ;; the log's state lives here and the index carries only LOG_ROOT in
+  ;; every log index of the process, found by its store and its key: the
+  ;; tree's own struct is laid out in every compiled object that holds one,
+  ;; so the log's state lives here and the index carries only LOG_ROOT in
   ;; its root_address -- one compare on a tree's every path
   (var pthread_mutex_t log_registry_access . PTHREAD_MUTEX_INITIALIZER)
   (var logindexes_t * log_registry . nil)
@@ -5323,7 +5350,7 @@
       (if (!= log_registry nil)
           (for ((size_t i . 0)) (< i ((-> log_registry size))) ((++ i))
             (let ((LogIndex * cand . #'(nth i (cof log_registry))))
-              (if (== (-> cand idx) idx)
+              (if (and (== (-> cand index_key) (-> idx hash_key)) (== (-> cand m) (-> idx m)))
                   (block
                     (set found cand)
                     break)))))
@@ -5336,7 +5363,7 @@
       (return found)))
 
   ;; defined with the cursors, after the tree they stand beside
-  (decl) (func log_push ((LogIndex * li) (int64_t k) (int64_t value)) (out void))
+  (decl) (func log_push ((BTreeIndex * idx) (int64_t k) (int64_t value)) (out void))
   (decl) (func log_add_run ((LogIndex * li) (logents_t * ents)) (out void))
   (decl) (func log_cursor ((LogIndex * li) (int mode) (int64_t k) (void * user)
                            (func rcb ((void * c) (Pointer * p)) (out bool))) (out bool))
@@ -5690,7 +5717,7 @@
     ;; is how its entries reach a run
     (if (== (-> idx root_address) LOG_ROOT)
         (block
-          (log_push (log_of idx) k value)
+          (log_push idx k value)
           (return)))
     ;; a row's insert queues its entry; the commit maps the queue in bulk
     (if (== 1 (idx_defer_here idx))
@@ -7585,7 +7612,7 @@
   ;; tree's own truncate keeps (bt_unlink_dead_values)
   (func log_row_alive ((LogIndex * li) (int64_t addr)) (out bool)
     (let ((Memory * m . #'(-> li m))
-          (const uint8_t * table_key . #'(-> (-> li idx) table_key)))
+          (const uint8_t * table_key . #'(-> li table_key)))
       (if (not (key_record_holds m table_key addr)) (return #f))
       (let ((Pointer p . #'(pointer_at m table_key addr))
             (Control c))
@@ -7600,7 +7627,7 @@
   ;; the rows a log hands back to a tree
   (func log_row_born ((LogIndex * li) (int64_t addr)) (out int64_t)
     (let ((Memory * m . #'(-> li m))
-          (const uint8_t * table_key . #'(-> (-> li idx) table_key)))
+          (const uint8_t * table_key . #'(-> li table_key)))
       (if (not (key_record_holds m table_key addr)) (return 0))
       (let ((Pointer p . #'(pointer_at m table_key addr))
             (Control c))
@@ -7619,7 +7646,7 @@
   (func log_emit ((LogIndex * li) (int64_t addr) (void * user)
                   (func rcb ((void * c) (Pointer * p)) (out bool))) (out int)
     (let ((Memory * m . #'(-> li m))
-          (const uint8_t * table_key . #'(-> (-> li idx) table_key))
+          (const uint8_t * table_key . #'(-> li table_key))
           (Streams * held . #'(? (!= tl_streams_held nil)
                                  (cast (Streams *) tl_streams_held)
                                  (cast (Streams *) tl_streams_shared))))
@@ -7988,10 +8015,10 @@
   ;; bounded by the transaction's inserts, so it is drained every
   ;; LOG_QUEUE_LIMIT entries: a run written early only names rows a
   ;; reader judges anyway.
-  (func log_push ((LogIndex * li) (int64_t k) (int64_t value)) (out void)
+  (func log_push ((BTreeIndex * idx) (int64_t k) (int64_t value)) (out void)
     (let ((int64_t ks [1]))
       (set (nth 0 ks) k)
-      (idx_pending_push (-> li idx) ks value))
+      (idx_pending_push idx ks value))
     (if (and (!= tl_defer_maps 1) (>= (idx_pending_count) LOG_QUEUE_LIMIT))
         (idx_pending_apply)))
 
@@ -8115,62 +8142,58 @@
       (for ((size_t i . 0)) (< i ((-> log_registry size))) ((++ i))
         (let ((LogIndex * li . #'(nth i (cof log_registry))))
           (if (and (== (-> li m) m)
-                   (== 0 (memcmp (-> (-> li idx) table_key) table_key (cast size_t HASHKEY_SIZE))))
+                   (== 0 (memcmp (-> li table_key) table_key (cast size_t HASHKEY_SIZE))))
               (($ hit push_back) li))))
       (cast void 0)))
       (for ((size_t i . 0)) (< i (($ hit size))) ((++ i))
         (log_drop (nth i hit)))
       (return (? (> (($ hit size)) 0) 1 0))))
 
-  ;; IDX's entry for its store. Answers it with *KNOWN 1 when this store's
-  ;; directory is already in memory -- an attach run twice -- and otherwise
-  ;; made, or found for another store and EMPTIED, to be read again.
+  ;; LI made IDX's: what it is found by and what it reads its rows by, each
+  ;; interned, so that nothing of IDX's object is kept
+  (func log_index_of ((LogIndex * li) (BTreeIndex * idx)) (out void)
+    (pthread_mutex_init (aof (-> li access)) nil)
+    (set (-> li index_key) (intern_key (-> idx hash_key)))
+    (set (-> li table_key) (intern_key (-> idx table_key)))
+    (set (-> li m) (-> idx m))
+    (set (-> li key) (log_key_of idx))
+    (set (-> li next_id) 1)
+    (set (-> li doomed) nil)
+    (for ((int64_t t . 0)) (< t LOG_TIERS) ((++ t))
+      (set (nth t (-> li pending)) nil)))
+
+  ;; IDX's directory in its store. Answers it with *KNOWN 1 when it is in
+  ;; memory already -- an attach run twice, or the table's object closed and
+  ;; opened again -- and otherwise made, to be read from the disk.
   (func log_register ((BTreeIndex * idx) (int * known)) (out LogIndex *)
-    (let ((LogIndex * li . nil))
-      (set (cof known) 0)
-      ;; the find and the make under the registry's lock, given back by the
-      ;; hold however they leave (1.0.4): a `new' or a push refused throws
-      (block
-       (letin* ((hold (MutexGuard (aof log_registry_access))))
+    (set (cof known) 0)
+    ;; the find and the make under the registry's lock, given back by the
+    ;; hold however they leave (1.0.4): a `new' or a push refused throws
+    (letin* ((hold (MutexGuard (aof log_registry_access))))
       (if (== log_registry nil) (set log_registry (new* logindexes_t)))
       (for ((size_t i . 0)) (< i ((-> log_registry size))) ((++ i))
         (let ((LogIndex * cand . #'(nth i (cof log_registry))))
-          (if (== (-> cand idx) idx)
+          (if (and (== (-> cand index_key) (-> idx hash_key)) (== (-> cand m) (-> idx m)))
               (block
-                (set li cand)
-                break))))
-      (if (and (!= li nil) (== (-> li m) (-> idx m)))
-          (block
-            (set (cof known) 1)
-            (return li)))
-      (if (== li nil)
-          (block
-            (set li (new* LogIndex))
-            (pthread_mutex_init (aof (-> li access)) nil)
-            (set (-> li doomed) nil)
-            (for ((int64_t t . 0)) (< t LOG_TIERS) ((++ t))
-              (set (nth t (-> li pending)) nil))
-            ((-> log_registry push_back) li)))
-      (cast void 0)))
-      (log_release_all li)
-      (pthread_mutex_lock (aof (-> li access)))
-      (set (-> li idx) idx)
-      (set (-> li m) (-> idx m))
-      (set (-> li key) (log_key_of idx))
-      (set (-> li next_id) 1)
-      (pthread_mutex_unlock (aof (-> li access)))
-      (return li)))
+                (set (cof known) 1)
+                (return cand)))))
+      ;; its place in the list first, so that the push refuses nothing
+      ((-> log_registry reserve) (+ ((-> log_registry size)) 1))
+      (let ((LogIndex * li . #'(new* LogIndex)))
+        (log_index_of li idx)
+        ((-> log_registry push_back) li)
+        (return li))))
 
   ;; every log of a store, forgotten: it is being opened afresh, or closed.
   ;; An index still saying LOG_ROOT afterwards refuses until attached again.
-  (func log_forget_where ((Memory * m) (BTreeIndex * idx)) (out void)
+  (func log_forget_where ((Memory * m) (const uint8_t * index_key)) (out void)
     (if (== log_registry nil) (return))
     (pthread_mutex_lock (aof log_registry_access))
     (let ((size_t w . 0))
       (for ((size_t i . 0)) (< i ((-> log_registry size))) ((++ i))
         (let ((LogIndex * li . #'(nth i (cof log_registry))))
-          (if (or (and (!= m nil) (== (-> li m) m))
-                  (and (!= idx nil) (== (-> li idx) idx)))
+          (if (and (== (-> li m) m)
+                   (or (== index_key nil) (== (-> li index_key) index_key)))
               (block
                 (log_release_all li)
                 (pthread_mutex_destroy (aof (-> li access)))
@@ -8392,9 +8415,8 @@
 
   ;; a tree the store kept for this index: its entries into one run, its
   ;; storage back to the allocator, and the catalogue's root with it
-  (func log_from_tree ((LogIndex * li)) (out void)
-    (let ((BTreeIndex * idx . #'(-> li idx))
-          (logents_t ents)
+  (func log_from_tree ((LogIndex * li) (BTreeIndex * idx)) (out void)
+    (let ((logents_t ents)
           (LogTreeCtx tc))
       (set ($ tc idx) idx)
       (set ($ tc ents) (aof ents))
@@ -8431,11 +8453,7 @@
           (logents_t all)
           (logents_t blk)
           (Memory * m . #'(-> idx m)))
-      (pthread_mutex_init (aof (-> li access)) nil)
-      (set (-> li idx) idx)
-      (set (-> li m) m)
-      (set (-> li key) key)
-      (set (-> li next_id) 1)
+      (log_index_of li idx)
       (log_load li)
       (for ((size_t r . 0)) (< r (($ (-> li runs) size))) ((++ r))
         (let ((LogRun * run . #'(nth r (-> li runs))))
@@ -8479,14 +8497,14 @@
           (letin* ((streams (Streams (-> idx m))))
             (let ((int had_meta . #'(log_load li)))
               (if (> (-> idx root_address) -1)
-                  (log_from_tree li))
+                  (log_from_tree li idx))
               (if (== had_meta 0)
                   (log_write_meta li))
               (set (-> idx root_address) LOG_ROOT))
             (cast void 0)))
       (let ((const uint8_t * key . #'(log_key_of idx))
             (int has . 0))
-        (log_forget_where nil idx)
+        (log_forget_where (-> idx m) (-> idx hash_key))
         (pthread_mutex_lock (aof (-> (-> idx m) page_list_access)))
         (let ((PageEntry * e . #'(page_chain (-> idx m) key)))
           (while (!= e nil)
@@ -9460,16 +9478,17 @@
     (let ((SeqFetchCtx fc))
       (set ($ fc m) (-> s m))
       (set ($ fc found) 0)
+      ;; looked for and made in one hold, as an index's row is: a sequence
+      ;; has one row
+      (set tl_want_shared 0)
       (letin* ((streams (Streams (-> s m))))
         (cursor_walk (-> s m) (-> s hash_key) (aof streams)
                      (cast (void *) (aof fc)) seq_fetch_cb)
-        (cast void 0))
-      (if (== ($ fc found) 0)
-          (let ((SeqRow row))
-            (set ($ row current) (-> s from))
-            (letin* ((streams (Streams (-> s m))))
-              (offline_insert (-> s m) (-> s hash_key) (cast (BaseTable *) (aof row)))
-              (cast void 0)))))
+        (if (== ($ fc found) 0)
+            (let ((SeqRow row))
+              (set ($ row current) (-> s from))
+              (offline_insert (-> s m) (-> s hash_key) (cast (BaseTable *) (aof row)))))
+        (cast void 0)))
     (set (-> s initialized) 1))
 
   ;; the row, or a refusal that names the sequence -- a silent default

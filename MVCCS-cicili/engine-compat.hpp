@@ -353,9 +353,23 @@ struct EngineMemoryHandle {
     EngineRowShim<T, F> s{ m, &f };
     engine_cursor(m, T::hash_key, &s, &EngineRowShim<T, F>::call);
   }
-  template <typename T> void online_insert (T& o) { ::online_insert(m, T::hash_key, &o); }
-  template <typename T> void online_update (T& oldr, T& newr) { ::online_update(m, T::hash_key, &oldr, &newr); }
-  template <typename T> void online_delete (T& o) { ::online_delete(m, &o); }
+  // A TABLE'S INDEXES ARE ATTACHED BEFORE THE STREAMS GUARD, NEVER UNDER IT
+  // (1.0.8). The first thread to attach them holds the object's own lock for
+  // it, a C++ magic static's, and reads the catalogue under the guard. A
+  // write attached them from the row's map(), with the guard already in
+  // hand: beside a read by an index, or a TRUNCATE, that was the table's
+  // first caller too, each waited for what the other held, and with the
+  // guard held for good the whole server stood still -- 19 of 19 servers
+  // whose first calls were eight at once.
+  template <typename T> void online_insert (T& o) {
+    T::attach_indexes(); ::online_insert(m, T::hash_key, &o);
+  }
+  template <typename T> void online_update (T& oldr, T& newr) {
+    T::attach_indexes(); ::online_update(m, T::hash_key, &oldr, &newr);
+  }
+  template <typename T> void online_delete (T& o) {
+    T::attach_indexes(); ::online_delete(m, &o);
+  }
   // T::truncate_indexes names the table's indexes to the engine, which
   // rebuilds them in the hold it frees the dead rows in
   template <typename T> size_t truncate () {

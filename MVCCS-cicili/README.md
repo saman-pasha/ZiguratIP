@@ -2122,6 +2122,57 @@ the open), and it is red without both of either pair. One it does not hold: a
 staged row's payload before its control, which a rollback never reads. It is the
 same function as an index node's, where it matters, and costs nothing.
 
+## An index's struct comes and goes (1.0.8)
+
+A compiled table's indexes are statics of its object, and a server set to
+`LIBRARY/CACHE_MODE: NONE` closes objects. Through 1.0.7 it closed one as soon as
+a call of it had returned. The engine kept three things past that moment under
+the struct's ADDRESS, and the first commit after an insert ended the server:
+
+* **The transaction's queued entries** (`IdxPending`), mapped at its commit.
+  The server keeps what a transaction called open until the commit or the
+  rollback now (`LibraryPool::release`), and asks `engine_transaction_holds()`
+  after each call: a call that left nothing staged and nothing queued is done
+  with its object there and then.
+* **A log index's directory of runs** (`log_registry`), for as long as the process
+  lives. This one did not crash: the object opened next often stands where the
+  last one did, and its index was handed the other table's runs. In
+  `log_check objects`, which gives two tables' structs one address by turns, a
+  plain index answered 776 of 1 416 rows on 1.0.7, and the other 0 of 1 776. A
+  directory is found by its store and the index's key.
+* **An index being rebuilt by a `TRUNCATE`** (`IdxSwap`), the same.
+
+A model in the server's `ModelPool` is the fourth such thing, outside the engine:
+its destructor and its virtual calls are code of the object that made it. The
+pool holds that object open.
+
+### What it was hiding: a table's first callers
+
+With `NONE` alive, every first use of a table came again and again, and three
+faults of a table's FIRST use showed that `GLOBAL` has once in a server's life:
+
+* **An insert and a read by an index, both first, stood the server still for
+  good.** A table's indexes are attached by its first caller, once, under the
+  lock C++ gives a function's static. A read attached them and then took the
+  streams guard; a write took the guard and attached them inside it, from the
+  row's `map`. Each held what the other wanted, and with the guard held nobody
+  else moved again. Eight first callers at one moment did it to 19 servers of 19.
+  `engine-compat.hpp` attaches before the engine is entered -- it is compiled into
+  the objects, so they are compiled again with this release.
+* **An index the store had never met got its catalogue row with no guard at
+  all** (`bt_select_record`): the canonical streams, written beside whoever was
+  using them. One new store in three hundred came out wrong, in any mode -- `the
+  chunk is not an allocated record -- a torn link`, `hexmap ends inside the page`,
+  a `unique key` that nobody had used twice. The row is looked for and written in
+  one hold, as a sequence's now is. `log_check attach` has four threads attach
+  new indexes beside two writers: 1.0.7 fails it every time.
+* **`GLOBAL`'s table of open objects had no lock** (`Library/librarypool.cpp`), and
+  every worker writes it at an object's first call. `Test LibraryPool` ended
+  four runs of five in a segmentation fault, and the fifth went round for ever.
+
+`Test/run-cache-e2e.sh` asks the same work of a server in each mode, the crowd of
+first callers included, and compiles a procedure again beneath it.
+
 ## Build and run
 
     sh MVCCS-cicili/build.sh     # needs sbcl + the cicili checkout

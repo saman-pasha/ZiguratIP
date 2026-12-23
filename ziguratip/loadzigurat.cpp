@@ -108,14 +108,13 @@ void handle_client()
 	if (engine_autocommit() != 0)
 	  commit_transaction(globals_memory());
 
-	// CLOSED ONLY WHEN NOTHING CACHES IT. This read `!= NONE', which
-	// dlclosed the handle the GLOBAL and LOCAL caches were still holding
-	// -- the pool had dlopened each object once, so the first call's
-	// close unloaded it and the cache kept a handle to nothing -- while
-	// NONE, whose promise is a fresh load per use, never closed and so
-	// never reloaded. NONE closes; a cache keeps what it cached.
-	if (library_cache_mode == LibraryPool::NONE) library_pool.close(handle);
-	
+	// NONE closes an object once its transaction holds nothing of it, and
+	// a cache keeps what it cached (librarypool.hpp). A call that staged a
+	// row or queued an index entry keeps its object until the commit or the
+	// rollback below; one that only read, or committed its own work, is
+	// done with it here.
+	if (!engine_transaction_holds()) library_pool.release();
+
       } else if (function == "compile") {
 	if (Globals::trace_mode())
 	  std::cout << "function 'compile'" << std::endl;
@@ -142,12 +141,14 @@ void handle_client()
 	if (Globals::trace_mode())
 	  std::cout << "function 'commit'" << std::endl;      
 	commit_transaction(globals_memory());
+	library_pool.release();
 	Globals::client_stream()->write_std_ubyte((uint8_t)ResultType::SUCCESSFUL_DONE);
 
       } else if (function == "rollback") {
 	if (Globals::trace_mode())
 	  std::cout << "function 'rollback'" << std::endl;      
 	rollback_transaction(globals_memory());
+	library_pool.release();
 	Globals::client_stream()->write_std_ubyte((uint8_t)ResultType::SUCCESSFUL_DONE);
 
       } else if (function == "dba_pagefiles") {
@@ -249,6 +250,9 @@ namespace
       // included. A transaction the client committed has nothing staged,
       // so this is a no-op on the clean path.
       try { rollback_transaction(globals_memory()); } catch (...) {}
+      // and with it whatever compiled objects it still had open, an error's
+      // among them: the exception is caught and gone by now
+      library_pool.release();
       Globals::clear_peer();
       globals_clear_peer();
       Globals::set_client_stream(nullptr);

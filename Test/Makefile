@@ -14,6 +14,7 @@ SOURCES := main_test.cpp \
 	test_encoding.cpp \
 	test_configuration.cpp \
 	test_type.cpp \
+	test_librarypool.cpp \
 	test_modelpool.cpp \
 	test_misc.cpp \
 	test_zeytun.cpp \

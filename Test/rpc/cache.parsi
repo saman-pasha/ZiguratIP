@@ -1,0 +1,196 @@
+-- What Test/run-cache-e2e.sh asks of a server in each LIBRARY/CACHE_MODE.
+--
+-- Two tables of one shape, so that an object closed and another opened can
+-- stand at one address, each with every kind of index a table can have: a
+-- unique one, a plain one (a log, mvccs-lib.cicili) and a composite. The
+-- procedures that write one table link one table's object and no other.
+--
+-- An `ask' counts its table by a scan and through each of the three. It
+-- answers the count when they agree, and when they do not, all four in one
+-- negative number, in base 40000, which Test/cache-probe.cpp takes apart.
+
+SEQUENCE cachetest::ids
+BEGIN
+    FROM 1;
+    TO Long::MAX;
+    STEP 1;
+END
+
+TABLE cachetest::first
+BEGIN
+    COLUMN id    AS Long PRIMARY KEY;
+    COLUMN grp   AS Long INDEX KEY;
+    COLUMN kind  AS String;
+    COLUMN place AS Long;
+
+    INDEX KEY (kind, grp);
+END
+
+TABLE cachetest::second
+BEGIN
+    COLUMN id    AS Long PRIMARY KEY;
+    COLUMN grp   AS Long INDEX KEY;
+    COLUMN kind  AS String;
+    COLUMN place AS Long;
+
+    INDEX KEY (kind, grp);
+END
+
+PROCEDURE cachetest::put_first(p_count AS Long)
+RETURNS Long
+REQUIRES cachetest::first, cachetest::ids
+BEGIN
+    DECLARE i AS Long = 0;
+    DECLARE id AS Long = 0;
+    WHILE i < p_count BEGIN
+        SET id = cachetest::ids::NEXT();
+        INSERT INTO cachetest::first VALUES (id, id % 5, 'a', i);
+        SET i = i + 1;
+    END
+    RETURN id;
+END
+
+PROCEDURE cachetest::put_second(p_count AS Long)
+RETURNS Long
+REQUIRES cachetest::second, cachetest::ids
+BEGIN
+    DECLARE i AS Long = 0;
+    DECLARE id AS Long = 0;
+    WHILE i < p_count BEGIN
+        SET id = cachetest::ids::NEXT();
+        INSERT INTO cachetest::second VALUES (id, id % 5, 'a', i);
+        SET i = i + 1;
+    END
+    RETURN id;
+END
+
+PROCEDURE cachetest::ask_first()
+RETURNS Long
+REQUIRES cachetest::first
+BEGIN
+    DECLARE zero AS Long = 0;
+    DECLARE a AS String = 'a';
+    DECLARE scanned AS Long = 0;
+    DECLARE unique_ones AS Long = 0;
+    DECLARE plain AS Long = 0;
+    DECLARE composite AS Long = 0;
+    DECLARE g AS Long = 0;
+    SELECT scanned = scanned + 1 FROM cachetest::first;
+    SELECT unique_ones = unique_ones + 1 FROM cachetest::first WHERE id >= zero;
+    WHILE g < 5 BEGIN
+        SELECT plain = plain + 1 FROM cachetest::first WHERE grp == g;
+        SELECT composite = composite + 1 FROM cachetest::first WHERE kind == a AND grp == g;
+        SET g = g + 1;
+    END
+    IF scanned == unique_ones AND scanned == plain AND scanned == composite BEGIN RETURN scanned; END
+    RETURN zero - (((scanned * 40000 + unique_ones) * 40000 + plain) * 40000 + composite);
+END
+
+PROCEDURE cachetest::ask_second()
+RETURNS Long
+REQUIRES cachetest::second
+BEGIN
+    DECLARE zero AS Long = 0;
+    DECLARE a AS String = 'a';
+    DECLARE scanned AS Long = 0;
+    DECLARE unique_ones AS Long = 0;
+    DECLARE plain AS Long = 0;
+    DECLARE composite AS Long = 0;
+    DECLARE g AS Long = 0;
+    SELECT scanned = scanned + 1 FROM cachetest::second;
+    SELECT unique_ones = unique_ones + 1 FROM cachetest::second WHERE id >= zero;
+    WHILE g < 5 BEGIN
+        SELECT plain = plain + 1 FROM cachetest::second WHERE grp == g;
+        SELECT composite = composite + 1 FROM cachetest::second WHERE kind == a AND grp == g;
+        SET g = g + 1;
+    END
+    IF scanned == unique_ones AND scanned == plain AND scanned == composite BEGIN RETURN scanned; END
+    RETURN zero - (((scanned * 40000 + unique_ones) * 40000 + plain) * 40000 + composite);
+END
+
+-- a row deleted by its id: 1, or 0 when there was none
+PROCEDURE cachetest::drop_first(p_id AS Long)
+RETURNS Long
+REQUIRES cachetest::first
+BEGIN
+    DECLARE found AS Long = 0;
+    SELECT found = found + 1 FROM cachetest::first WHERE id == p_id;
+    DELETE FROM cachetest::first WHERE id == p_id;
+    RETURN found;
+END
+
+-- a unique key given twice: refused, by an exception this object's code raises
+PROCEDURE cachetest::twice()
+RETURNS Long
+REQUIRES cachetest::first, cachetest::ids
+BEGIN
+    DECLARE id AS Long = cachetest::ids::NEXT();
+    INSERT INTO cachetest::first VALUES (id, 1, 'a', 0);
+    INSERT INTO cachetest::first VALUES (id, 1, 'a', 0);
+    RETURN id;
+END
+
+PROCEDURE cachetest::reclaim()
+RETURNS Long
+REQUIRES cachetest::first, cachetest::second
+BEGIN
+    TRUNCATE cachetest::first;
+    TRUNCATE cachetest::second;
+    RETURN 1;
+END
+
+-- A MODEL IN THE POOL, of a class this object defines: its virtual call and its
+-- destructor are this object's code. Answers 1000 for each time one was built
+-- and what the model says of the argument.
+PROCEDURE cachetest::ask_model(p_what AS Long)
+RETURNS Long
+BEGIN CPP
+#include <memory>
+#include "modelpool.hpp"
+#include "typelong.hpp"
+struct CacheTestModel {
+  long built;
+  CacheTestModel(long n) : built(n) {}
+  virtual long said(long what) { return this->built * 1000 + what * 2; }
+  virtual ~CacheTestModel() { this->built = -1; }
+};
+static long cachetest_models = 0;
+static Zigurat::Long cachetest_model(const Zigurat::Long& what)
+{
+  std::shared_ptr<CacheTestModel> model = std::static_pointer_cast<CacheTestModel>(
+    Zigurat::ModelPool::held("cachetest", [] () -> std::shared_ptr<void> {
+        return std::static_pointer_cast<void>(std::make_shared<CacheTestModel>(++cachetest_models));
+      }));
+  return Zigurat::Long(model->said(what.value()));
+}
+END
+BEGIN
+    DECLARE said AS Long = `cachetest_model(p_what);
+    RETURN said;
+END
+
+PAGE cachetest::put_page
+REQUIRES cachetest::first, cachetest::ids
+BEGIN
+PUBLIC:
+    OVERRIDE FUNCTION PAGE_LOAD() RETURNS Void
+    BEGIN
+        DECLARE id AS Long = cachetest::ids::NEXT();
+        INSERT INTO cachetest::first VALUES (id, id % 5, 'a', 0);
+        ECHO 'put ', id;
+    END
+END
+
+-- a page that writes a row and then fails: neither stands
+PAGE cachetest::bad_page
+REQUIRES cachetest::first, cachetest::ids
+BEGIN
+PUBLIC:
+    OVERRIDE FUNCTION PAGE_LOAD() RETURNS Void
+    BEGIN
+        DECLARE id AS Long = cachetest::ids::NEXT();
+        INSERT INTO cachetest::first VALUES (id, 1, 'a', 0);
+        INSERT INTO cachetest::first VALUES (id, 1, 'a', 0);
+        ECHO 'put ', id;
+    END
+END

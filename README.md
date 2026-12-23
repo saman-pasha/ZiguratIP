@@ -104,13 +104,14 @@ export DYLD_LIBRARY_PATH=$ZIGURATIP_HOME/lib    # LD_LIBRARY_PATH on Linux
 
 Settings live in `home/etc/ziguratip.conf`, which documents every option the
 server reads. The shipped values run the demo and the tutorials as they are:
-the store is created on first use and kept between restarts, objects are
-reloaded rather than cached so a recompile takes effect, and requests are
-traced to stdout.
+the store is created on first use and kept between restarts, a compiled object
+the server has opened is kept open, and requests are not traced.
 
-Two worth knowing about before anything busy: `TRACE_MODE` logs every request,
-and `LIBRARY/CACHE_MODE: NONE` reloads each compiled object on every use.
-Set the first to `FALSE` and the second to `GLOBAL` for a real deployment.
+Two worth changing while you develop, and back again for anything busy:
+`TRACE_MODE: TRUE` logs every request to stdout, and `LIBRARY/CACHE_MODE: NONE`
+opens each compiled object for the transaction that calls it, so one you compile
+again is what the next transaction gets. With the shipped `GLOBAL` it is
+picked up when the server next starts.
 
 ### Run
 
@@ -305,8 +306,10 @@ The parameter is not called `country`, because `WHERE country == country` would
 compare the column with itself. `SELECT` counts by assigning rather than by
 returning rows — see [SELECT](doc/select.md).
 
-`CACHE_MODE: NONE` is the shipped default, so the server picks it up on the next
-call with no restart. Call it exactly as in step 7.
+The server opens it at its first call, with no restart: call it exactly as in
+step 7. Compile it a second time and a restart is needed, because the server
+keeps an object it has opened -- or set `LIBRARY/CACHE_MODE: NONE` while you are
+changing things, and every transaction gets what was compiled last.
 
 ### 9. Turn on certificates
 
@@ -358,9 +361,9 @@ Verify the whole of it:
 
 **Deploying it elsewhere.** `home` is the install prefix and the runtime
 directory both, so copying it is the deployment — nothing outside it is needed
-at run time. Set `TRACE_MODE: FALSE` and `LIBRARY/CACHE_MODE: GLOBAL` for
-anything busy, and remember that caching means a recompiled object is ignored
-until the server restarts. [doc/tutorial.md](doc/tutorial.md) covers a real
+at run time. Leave `TRACE_MODE: FALSE` and `LIBRARY/CACHE_MODE: GLOBAL`, as they
+are shipped, for anything busy, and remember that caching means a recompiled
+object is ignored until the server restarts. [doc/tutorial.md](doc/tutorial.md) covers a real
 installation, including putting Zeytun behind a reverse proxy.
 
 ---
@@ -650,10 +653,12 @@ Three ways in: `home/bin/parsi file.parsi` offline, `Connector::compile` over th
 binary protocol, or the compiler page at `/compiler.zt`. All three run the same
 compiler in the same process shape.
 
-> `LIBRARY/CACHE_MODE` decides what happens next. `NONE` re-opens the object on
-> every use, so a recompile takes effect immediately — what you want while
-> developing. `GLOBAL` and `LOCAL` cache it, which is faster and means a
-> recompiled object is ignored until the server restarts.
+> `LIBRARY/CACHE_MODE` decides what happens next. `NONE` keeps an object open for
+> the transaction that called it and closes it when that has ended, so a
+> recompile is what the next transaction gets — what you want while developing.
+> `GLOBAL`, the default, keeps every object for the process and `LOCAL` for the
+> thread, which is faster and means a recompiled object is ignored until the
+> server restarts.
 
 ---
 
@@ -958,7 +963,7 @@ Tests are `ZTEST(Suite, name)` blocks in `Test/test_*.cpp`, registered at load
 time, so a new file needs nothing but a line in `Test/Makefile`. `Test <filter>`
 runs one suite or one case; `Test --help` lists what is there.
 
-Three scripts do the things a unit test cannot see, because they need two
+Four scripts do the things a unit test cannot see, because they need two
 processes:
 
 | | |
@@ -966,9 +971,10 @@ processes:
 | `Test/run-e2e.sh` | the suite against a live server, plus keep-alive and a missing page |
 | `Test/run-permissions-e2e.sh` | certificates granting different things, over both protocols |
 | `Test/run-reload-e2e.sh` | a library replaced under a running server |
+| `Test/run-cache-e2e.sh` | the three cache modes answering alike, an object compiled again under a running server, a table's first callers all at once |
 
-The last two need `demo/build.sh` to have run. All three start their own server
-and stop it again.
+The second and the third need `demo/build.sh` to have run. All four start their
+own server and stop it again.
 
 ---
 
@@ -1046,13 +1052,16 @@ suite passes. Some things are known to be incomplete:
   table until a `TRUNCATE`. A machine that stops is another matter: a commit
   that returned is on the disk, but an index may be left in pieces with nothing
   to say so, and `TRUNCATE` puts it right (MVCCS-cicili/README.md, 1.0.6).
-- **`LIBRARY/CACHE_MODE: NONE` ends the server at the first insert that another
-  call follows.** It unloads an object after every call, and a transaction's
-  index entries wait for its commit under the address their index has in that
-  object (`idx_pending_apply`); so does a log index's list of runs. As old as
-  either, and seen on 1.0.4 too. `GLOBAL`, the default, and `LOCAL` keep their
-  objects.
-
+- **`LIBRARY/CACHE_MODE: NONE` works (1.0.8), and a new store may be met by many
+  callers at once, in every mode.** Through 1.0.7 a server set to `NONE` closed an
+  object as a call of it returned, with the transaction's index entries still
+  naming it: the first commit after an insert ended the server. It closes an
+  object when its transaction has ended now. Looking for that turned up three
+  faults of the default as well: two first callers of one table, an insert and a
+  read by an index, stood the whole server still for good; a new store's first
+  callers could damage it (one start in three hundred); and `GLOBAL`'s table of
+  open objects was written by every worker with no lock.
+  `Test/run-cache-e2e.sh` holds all of it (MVCCS-cicili/README.md, 1.0.8).
 - **A socket is closed once, and always (1.0.7).** A stream closed by hand kept
   its descriptor's number, and its destructor closed that number again: by then,
   in a program of several threads, somebody else's connection, whose peer was

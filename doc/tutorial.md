@@ -186,7 +186,7 @@ its default. The ones worth knowing first:
 
 ```
 RESET_MODE: FALSE       # TRUE erases every table at startup
-TRACE_MODE: TRUE        # log each request and transaction; turn off when busy
+TRACE_MODE: FALSE       # TRUE logs each request and transaction
 
 MEMORY:
 	PAGE_SIZE: 65536    # a new store's; a store keeps its own in data/pagesize
@@ -196,24 +196,24 @@ TRANSACTION:
 	ISOLATION_LEVEL: READ-COMMITTED
 
 LIBRARY:
-	CACHE_MODE: NONE    # reload objects on use; GLOBAL or LOCAL cache them
+	CACHE_MODE: GLOBAL  # keep an object once opened; NONE opens it for each transaction
 
 COMPILER:
-	CPP: c++            # must be on PATH at run time
+	CPP: clang++        # must be on PATH at run time
 
 SERVER:                 # Zigurat
 	PORT: 2160
-	POOL_SIZE: 5
+	POOL_SIZE: 32
 
 HTTP:                   # Zeytun
 	PORT: 2190
-	POOL_SIZE: 5
+	POOL_SIZE: 64
 	SESSION_TIMEOUT: 1800
 ```
 
 `POOL_SIZE` is worker threads, and a thread is held for as long as a connection
 lives — Zeytun keeps connections alive for `TIMEOUT` seconds. Raise it if you
-expect more concurrent clients than five.
+expect more concurrent clients than that.
 
 The same is true of `SERVER/POOL_SIZE` on the binary port, and there it bites
 harder: a binary connection holds its thread until the client hangs up, so that

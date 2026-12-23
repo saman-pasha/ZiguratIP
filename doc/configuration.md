@@ -22,13 +22,19 @@ Boolean config for reset the whole data stored in ZiguratIP data directory at st
 
 Boolean config that enables tracing on ziguratip transactions and client calls.
 
-## LIBRARY/GLOBAL_CACHE_MODE
+## LIBRARY/CACHE_MODE
 
-Enables caching libraries globaly between sessions during each ziguratip process run.
+How long the server keeps a compiled object it has opened. Three values:
 
-## LIBRARY/LOCAL_CACHE_MODE
-
-Enables caching libraries localy during each session life time.
+- `GLOBAL`, the default: as long as the process runs. An object compiled again is
+  ignored until the server restarts.
+- `LOCAL`: as long as the worker thread that opened it, which is the process's
+  life too, with a table of its own for each thread and no lock to take.
+- `NONE`: until the transaction that called it has ended -- or sooner, after a call
+  that left the transaction nothing to commit. An object compiled again is what
+  the next transaction gets, which is what you want while developing. One that a
+  model in the pool came from stays open while the model is held
+  (`Library/modelpool.hpp`).
 
 ## TRANSACTION/MODE
 

@@ -35,6 +35,14 @@ namespace Zigurat
   // held() are a matched pair and mixing types under one name is the caller's
   // bug, not something this can check.
   //
+  // THE OBJECT A MODEL CAME FROM STAYS OPEN WHILE THE MODEL IS HELD. What
+  // destroys a model, and every virtual call made on one, is code of the
+  // object that built it, and under LIBRARY/CACHE_MODE: NONE a server closes
+  // an object once the transaction that called it has ended. So `held' and
+  // `keep' open the object they are called from once more, and the reference
+  // goes when the model does. Such an object, compiled again, is the old one
+  // until its models are released.
+  //
   // THREADS. Every worker serves requests on its own thread and they share this,
   // so everything below takes the lock. `held' takes it across the LOAD as well
   // as the lookup, deliberately: two requests arriving together for a model

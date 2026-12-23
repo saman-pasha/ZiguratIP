@@ -407,9 +407,10 @@ before reaching that point go back too. The catalogue still holds exactly seven
 rows, not eleven. That is the constraint and the rollback both doing their job,
 in one line of log.
 
-**Recompiling an object needs a server restart**, whatever `CACHE_MODE` says.
-Nothing calls `dlclose`, so the dynamic loader keeps handing back the copy it
-first loaded. Rebuild, restart, then reload the page.
+**Recompiling an object needs a server restart** under `CACHE_MODE: GLOBAL`, the
+default, and `LOCAL`: the server keeps the copy it first loaded. Rebuild,
+restart, then reload the page. Under `CACHE_MODE: NONE` the next request gets the
+new one.
 
 **Reading the generated code** is the fastest way to understand a compile
 error. The `.out` file next to it holds the exact compiler invocation and its

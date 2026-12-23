@@ -23,6 +23,15 @@
 //
 //   log_check pace ; log_check pacereopen
 //
+// and one is a table whose object is closed after every transaction and
+// opened again, at another address or where another table's was (1.0.8):
+//
+//   log_check objects
+//
+// and one a new store's first callers, all at one moment (1.0.8):
+//
+//   log_check attach
+//
 // What it pins: the inserting transaction sees its own rows through every
 // cursor before it commits, another transaction none of them before and all
 // after; equality, the four ranges, not-equal and the full walk agree with
@@ -41,6 +50,8 @@
 #include <string>
 #include <thread>
 #include <atomic>
+#include <vector>
+#include <sys/mman.h>
 #include "engine.hpp"
 #include "filestream.hpp"
 #include "mapstream.hpp"
@@ -481,6 +492,177 @@ static int phase_back () {
   return 0;
 }
 
+// ---- an index's struct comes and goes --------------------------------
+// A compiled table's indexes are statics of its object, and a server set to
+// LIBRARY/CACHE_MODE: NONE closes an object once the transaction that called
+// it has ended. An Object here stands for one: the table's key, its two
+// indexes and their names on a page of their own, at a place the check
+// chooses, and the page GONE when it is closed, so that whatever the engine
+// still reads of it ends the process.
+struct Object {
+  uint8_t table_key[20];
+  char names[2][8];
+  BTreeIndex plain, unique;
+};
+static const size_t PLACE = 65536;
+static char* places = nullptr;              // two of them, nobody else's
+
+struct ObjectRow : public BaseTable {
+  Object* of = nullptr;
+  int64_t grp = 0, uid = 0;
+  int64_t pack_size () override { return 16; }
+  void pack (Zigurat::binarystream& io) override { io.write_std_long(grp); io.write_std_long(uid); }
+  void unpack (Zigurat::binarystream& io) override { io.read_std_long(grp); io.read_std_long(uid); }
+  void map (void*) override { bt_map(&of->plain, grp, pointer.address); bt_map(&of->unique, uid, pointer.address); }
+  void unmap (void*) override { bt_unmap(&of->plain, grp, pointer.address); bt_unmap(&of->unique, uid, pointer.address); }
+};
+
+static Object* object_open (int place, int table) {
+  if (places == nullptr) places = (char*)mmap(nullptr, 2 * PLACE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  void* at = mmap(places + place * PLACE, PLACE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  Object* o = new (at) Object;
+  for (int i = 0; i < 20; i++) o->table_key[i] = (uint8_t)(100 + 40 * table + i);
+  BTreeIndex* both[2] = { &o->plain, &o->unique };
+  for (int i = 0; i < 2; i++) {
+    uint8_t key[20];
+    for (int j = 0; j < 20; j++) key[j] = (uint8_t)(150 + 40 * table + 10 * i + j);
+    snprintf(o->names[i], sizeof o->names[i], "O%d%d", table, i);
+    BTreeIndex* x = both[i];
+    x->m = g_m; x->name = o->names[i]; x->hash_key = intern_key(key); x->table_key = o->table_key;
+    x->catalogue_id = 621000 + 10 * table + i; x->is_unique = i; x->branching_factor = 3; x->min_degree = 2; x->max_degree = 4;
+    x->root_address = -1; x->record_pointer = pointer_null(); x->levels = 1; x->is_dependent = 0; x->dep_hash_key = nullptr;
+    bt_select_record(x);
+  }
+  return o;
+}
+static void object_close (Object* o) { mmap((void*)o, PLACE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0); }
+
+// every row counted by a walk of each index, and one group's by its key
+static Object* asked = nullptr;
+struct Tally { long rows, wrong; int table; };
+static bool tally_cb (void* u, Pointer* p) {
+  Tally* t = (Tally*)u; ObjectRow r; r.pointer = *p; read_row(g_m, &r);
+  t->rows++; if (r.uid / 1000000 != t->table) t->wrong++; return true;
+}
+static long rows_by (Object* o, int which, int table) {
+  Tally t{0, 0, table}; bt_cursor_rows_deep(which ? &o->unique : &o->plain, &t, tally_cb);
+  return t.wrong ? -t.wrong : t.rows;
+}
+static void name_indexes (void*) { trunc_index(&asked->plain); trunc_index(&asked->unique); }
+static void remap_row (void*, Pointer* p) { ObjectRow r; r.of = asked; r.pointer = *p; read_row(g_m, &r); r.map(nullptr); }
+
+static int phase_objects () {
+  remove(HEX); remove(DAT);
+  g_m = engine_memory_new();
+  memory_open(g_m, open_store(HEX, true), open_store(DAT, true), 8192);
+  long want[2] = { 0, 0 }, bad = 0, first = -1, most = 0; int64_t uid[2] = { 0, 0 };
+  const int ROUNDS = 80;
+  for (int r = 0; r < ROUNDS; r++) {
+    // table 0's object where it did not stand last time; then table 1's
+    // where table 0's has just been
+    const int place = r & 1;
+    for (int table = 0; table < 2; table++) {
+      begin_transaction(g_m);
+      Object* o = object_open(place, table);
+      if (rows_by(o, 0, table) != want[table] || rows_by(o, 1, table) != want[table]) { bad++; if (first < 0) first = r; }
+      ObjectRow last;
+      for (int i = 0; i < 20 + 5 * table; i++) {
+        ObjectRow n; n.of = o; n.grp = i % 5; n.uid = 1000000 * table + uid[table]++;
+        online_insert(g_m, o->table_key, &n); last = n;
+      }
+      if (r % 3 == 1) { online_delete(g_m, &last); want[table]--; }
+      if (r % 10 == 9) { rollback_transaction(g_m); if (r % 3 == 1) want[table]++; }
+      else { want[table] += 20 + 5 * table; commit_transaction(g_m); }
+      if (r % 20 == 19) {
+        begin_transaction(g_m);
+        asked = o; truncate_table(g_m, o->table_key, name_indexes, remap_row);
+        commit_transaction(g_m);
+      }
+      int64_t runs = 0, pend = 0; if (log_on()) engine_log_state(&o->plain, &runs, &pend);
+      if (runs > most) most = runs;
+      object_close(o);
+    }
+  }
+  check("rounds in which a table answered other than its own rows", bad, 0);
+  if (bad) printf("     the first in round %ld\n", first);
+  if (log_on()) check("the merges go on from one opening to the next: at most 12 runs", most <= 12 ? 1 : (long)most, 1);
+  // and from the disk
+  engine_memory_delete(g_m);
+  g_m = engine_memory_new();
+  memory_open(g_m, open_store(HEX, false), open_store(DAT, false), 8192);
+  begin_transaction(g_m);
+  for (int table = 0; table < 2; table++) {
+    Object* o = object_open(1 - table, table);
+    check(table ? "the second table's rows after a reopen, by its plain index" : "the first table's rows after a reopen, by its plain index", rows_by(o, 0, table), want[table]);
+    check("     and by its unique one", rows_by(o, 1, table), want[table]);
+    object_close(o);
+  }
+  commit_transaction(g_m);
+  remove(HEX); remove(DAT);
+  return 0;
+}
+
+// ---- a store's first callers, all at once ----------------------------
+// An index the store has never met gets its row in the catalogue when it is
+// attached. Through 1.0.7 that write was made with no guard: here four
+// threads attach six new indexes apiece while two more insert into a table
+// whose own stood before, and what each of them wrote has to be there.
+static int phase_attach () {
+  const int ROUNDS = 40, ATTACHERS = 4, EACH = 6, WRITERS = 2, ROWS = 60;
+  static BTreeIndex xs[ATTACHERS][EACH];
+  static uint8_t keys[ATTACHERS][EACH][20];
+  static char names[ATTACHERS][EACH][8];
+  long refused = 0, twice = 0, lost = 0;
+  auto attach_new = [&] (int t, int i) -> int {
+    for (int j = 0; j < 20; j++) keys[t][i][j] = (uint8_t)(90 + 17 * t + 41 * i + j);
+    snprintf(names[t][i], sizeof names[t][i], "A%d%d", t, i);
+    BTreeIndex* x = &xs[t][i];
+    x->m = g_m; x->name = names[t][i]; x->hash_key = intern_key(keys[t][i]); x->table_key = ROW_KEY;
+    x->catalogue_id = 622000 + 10 * t + i; x->is_unique = i & 1; x->branching_factor = 3; x->min_degree = 2; x->max_degree = 4;
+    x->root_address = -1; x->record_pointer = pointer_null(); x->levels = 1; x->is_dependent = 0; x->dep_hash_key = nullptr;
+    return bt_select_record(x);
+  };
+  for (int r = 0; r < ROUNDS; r++) {
+    remove(HEX); remove(DAT);
+    open_all(true);
+    std::atomic<int> arrived(0); std::atomic<long> threw(0);
+    std::vector<std::thread> ts;
+    auto together = [&] { arrived++; while (arrived < ATTACHERS + WRITERS) std::this_thread::yield(); };
+    for (int t = 0; t < ATTACHERS; t++) ts.emplace_back([&, t] {
+        begin_transaction(g_m);
+        together();
+        try { for (int i = 0; i < EACH; i++) attach_new(t, i); commit_transaction(g_m); }
+        catch (const std::exception& e) { if (!threw++) printf("     %s\n", e.what()); try { rollback_transaction(g_m); } catch (...) {} }
+      });
+    for (int w = 0; w < WRITERS; w++) ts.emplace_back([&, w] {
+        together();
+        try {
+          for (int i = 0; i < ROWS; i++) { begin_transaction(g_m); insert(i % 5, 1000 * w + i, i); commit_transaction(g_m); }
+        } catch (const std::exception& e) { if (!threw++) printf("     %s\n", e.what()); try { rollback_transaction(g_m); } catch (...) {} }
+      });
+    for (auto& t : ts) t.join();
+    refused += threw;
+    engine_memory_delete(g_m);
+
+    try {
+      open_all(false);
+      begin_transaction(g_m);
+      if (all() != WRITERS * ROWS) lost++;
+      long by_uid = 0; bt_cursor_rows_deep(&U, &by_uid, count_cb);
+      if (by_uid != WRITERS * ROWS) lost++;
+      commit_transaction(g_m);
+      // attached again each is met: its row is there
+      for (int t = 0; t < ATTACHERS; t++) for (int i = 0; i < EACH; i++) if (attach_new(t, i) != 0) twice++;
+    } catch (const std::exception& e) { printf("     opened again: %s\n", e.what()); lost += 2; }
+    engine_memory_delete(g_m);
+  }
+  check("first callers of forty new stores that were refused", refused, 0);
+  check("indexes with no row in the catalogue afterwards, of 960", twice, 0);
+  check("indexes that lost rows written beside them, of 80", lost, 0);
+  remove(HEX); remove(DAT);
+  return 0;
+}
+
 int main (int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   const char* phase = argc > 1 ? argv[1] : "main";
@@ -493,6 +675,8 @@ int main (int argc, char** argv) {
   else if (!strcmp(phase, "back")) rc = phase_back();
   else if (!strcmp(phase, "pace")) rc = phase_pace();
   else if (!strcmp(phase, "pacereopen")) rc = phase_pace_reopen();
+  else if (!strcmp(phase, "objects")) rc = phase_objects();
+  else if (!strcmp(phase, "attach")) rc = phase_attach();
   else { printf("unknown phase %s\n", phase); return 2; }
   (void)expect_all;
   printf("\nlog_check %s: %s (%d failures)\n", phase, failures ? "RED" : "all green", failures);
