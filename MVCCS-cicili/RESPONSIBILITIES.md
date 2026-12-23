@@ -139,8 +139,13 @@ rotations during insert break a concurrent iterator (`_cursor`,
 `_dead_pointers`).
 
 ### The control block I/O
-`_dump_control` / `_load_control` write and read the two hexmap bytes and
-the six data-file fields as one unit.
+`_dump_control` / `_load_control` write and read the three hexmap bytes and
+the six data-file fields as one unit. It is several writes all the same, and a
+process may be killed between any two, so their order is part of the contract
+(1.0.6): settling a record writes its birth and death, the state it settles
+to, and last the byte that carries the lock, by which the open finds
+unfinished work; a record that was not there (`record_begin`) has its payload,
+its fields and its data chunks' marks before the control that makes it one.
 
 ### ISUD — what a write stages
 `online_insert/update/delete<T>`: allocate (update: allocate the *new*
@@ -190,7 +195,9 @@ chunk by chunk, handing the streams back around each callback.
   under `__TRANSACTIONS__` (id + commit time), with a thread-local
   re-entry latch because constructing the `thread_local Transaction`
   calls back into it.
-* `commit_transaction`: ONE stamp for the whole transaction; then the
+* `commit_transaction`: real time waited for where the version clock has run
+  ahead of it (1.0.6: nothing in the files carries a time that has not come);
+  ONE stamp for the whole transaction; then the
   write-ahead intention (`_write_transaction(id, commit_time)` +
   `_sync`), then every staged control block flipped to committed
   (`_commit_pointer`) + `_sync`, then the intention retired + `_sync`.
@@ -206,9 +213,14 @@ chunk by chunk, handing the streams back around each callback.
   list; read `__TRANSACTIONS__`; walk every page — every locked record
   found is finished the way its transaction's intention says (commit
   time recorded → `_commit_pointer`, else `_rollback_pointer`); free
-  runs are measured from the hexmap and registered; then every spent
+  runs are measured from the hexmap and registered, what is free side by
+  side as one span; then every spent
   transaction record is freed. The walk continues *past* holes
-  (rollback leaves free space mid-page).
+  (rollback leaves free space mid-page). A staged row whose transaction
+  recorded no intention also says that a writer was killed, maybe in the
+  middle of one of that table's trees: the open reports it (`memory_cut`),
+  and whoever knows the table rebuilds its indexes from its rows
+  (`<TABLE>_mend`, or `tables_mend` for the compiled objects of a server).
 
 ### TRUNCATE — the one reclaimer
 `truncate<T>()` is `truncate_table`: under one exclusive hold, read every
@@ -299,7 +311,8 @@ by design (NEXT is never rolled back).
    forever.
 4. **Crash safety by ordering, not logging**: new version elsewhere →
    intention synced → control blocks flipped → intention retired; data
-   synced before hexmap.
+   synced before hexmap. A tree is the exception: it is written in place, and
+   built again after a writer killed in the middle of one.
 5. **Nothing is reclaimed implicitly.** Delete marks; only TRUNCATE
    frees, and only settled rows.
 6. **Callbacks run unguarded.** Procedure code inside a cursor may

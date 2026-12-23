@@ -428,12 +428,18 @@ namespace Zigurat
     impl << '}' << std::endl;
 
     // the ensure pointers: a static initializer that touches no store,
-    // so an index cursor's first use attaches before it walks
+    // so an index cursor's first use attaches before it walks. And the
+    // table says it is here, for as long as its object is loaded, so that
+    // the server can rebuild its indexes after a killed writer (tables_mend)
     impl << "static struct " << name << "_engine_registrar_t {" << std::endl;
     impl << TAB1 << name << "_engine_registrar_t() {" << std::endl;
     for (const index_desc_t& index : indexes)
       impl << TAB2 << name << "::" << std::get<3>(index) << ".ensure = &" << name << "::attach_indexes;" << std::endl;
+    if (!indexes.empty())
+      impl << TAB2 << "engine_register_table<" << name << ">();" << std::endl;
     impl << TAB1 << "}" << std::endl;
+    if (!indexes.empty())
+      impl << TAB1 << "~" << name << "_engine_registrar_t() { engine_unregister_table<" << name << ">(); }" << std::endl;
     impl << "} _" << name << "_engine_registrar;" << std::endl;
 
     impl << name << "::" << name << "()" << std::endl; // Default Constructor

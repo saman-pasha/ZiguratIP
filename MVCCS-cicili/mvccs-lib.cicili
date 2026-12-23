@@ -364,9 +364,9 @@
     ;; The wait is the lead and nothing more: microseconds for an ordinary
     ;; commit, spun out rather than slept away because a sleep's own
     ;; granularity would cost more than the wait; milliseconds for a flush
-    ;; that outran the clock, slept through in one call. It is paid outside
-    ;; the streams guard -- the rows are durable before it starts -- so a
-    ;; committer waiting here holds nothing that another thread needs.
+    ;; that outran the clock, slept through in one call. A commit pays it
+    ;; BEFORE it takes its stamp, with the streams guard given back
+    ;; (commit_transaction, 1.0.6), and so writes no time that has not come.
     (func clock_settle ((time_t stamp)) (out void)
       (let ((int64_t target . #'(cast int64_t stamp))
             (int64_t now . #'(mvccs_wall_micros)))
@@ -987,6 +987,13 @@
         (throw* (MemoryException "no transaction on this thread")))
     (return tl_txn))
 
+  ;; a table's key, or the address of a transaction's record: see "A WRITER
+  ;; CUT IN THE MIDDLE OF A TREE"
+  (struct CutMark
+    (member const uint8_t * key)
+    (member int64_t address)
+    (member CutMark * next))
+
   ;; ==================================================================
   ;; Memory -- the store. Data only; the operations are the free
   ;; functions below (Cicili checks struct methods top-down, and the
@@ -1035,7 +1042,14 @@
     ;; when an index was last moved off the pages that wait under
     ;; DOOMED_HASHKEY, 0 when none waits -- see "TRUNCATE BESIDE OTHER
     ;; SESSIONS"
-    (member int64_t doomed_at))
+    (member int64_t doomed_at)
+    ;; the open found a writer cut before its commit's intention: 0 no, 1
+    ;; and CUT_TABLES names what it had staged rows in, 2 and any table may
+    ;; be meant. CUT_MARKS are the records that say so to the next open,
+    ;; until memory_mended -- see "A WRITER CUT IN THE MIDDLE OF A TREE"
+    (member int cut)
+    (member CutMark * cut_tables)
+    (member CutMark * cut_marks))
 
   ;; the cache's hooks into the memory tier, defined with the tree below
   (decl) (func bt_cache_new () (out void *))
@@ -1523,31 +1537,78 @@
   ;; ==================================================================
   ;; Control block I/O -- _dump_control / _load_control
   ;; ==================================================================
-  (func dump_control ((Memory * m) (const Pointer * p) (const Control * c)) (out void)
-    (let ((uint8_t online_hexmap . #'(cast uint8_t (+ CONTROL_CHUNK
-                                       (+ (cast int (-> c online_state)) (cast int (-> c online_lock))))))
-          (uint8_t offline_hexmap . #'(cast uint8_t (+ CONTROL_CHUNK
-                                        (+ (cast int (-> c offline_state)) (cast int (-> c offline_lock)))))))
-      ;; a failed read poisons the stream and every write after it no-ops --
-      ;; writes clear first, exactly as the read accessors do
-      (if (not ((-> (-> m hexmap_io) good)))
-          ((-> (-> m hexmap_io) clear)))
-      ((-> (-> m hexmap_io) seekp) (ptr_hexmap p) std::ios::beg)
-      ((-> (-> m hexmap_io) write_std_ubyte) online_hexmap)
-      ((-> (-> m hexmap_io) write_std_ubyte) offline_hexmap)
-      ((-> (-> m hexmap_io) write_std_ubyte) CONTROL_STANDALONE_CHUNK)
+  ;; A CONTROL IS THREE BYTES OF THE HEXMAP AND SIX FIELDS OF THE DATA FILE,
+  ;; and THE ORDER THEY ARE WRITTEN IN IS WHAT A KILLED WRITER IS MENDED BY
+  ;; (1.0.6). The open asks one thing of a record: whether its first byte
+  ;; still carries a lock. Then it is a transaction's unfinished work, and
+  ;; the open finishes it or takes it back as that transaction's intention
+  ;; says (memory_initialize). So a kill between any two writes must leave
+  ;; the lock standing, or a record that is whole.
+  ;;
+  ;; SETTLING one that is there, at a commit, a rollback or a stamp:
+  ;;   its birth and its death;
+  ;;   the state it settles to -- the second byte, with the third;
+  ;;   the first byte, and the lock with it;
+  ;;   and what its stager left, which nobody asks of a settled record.
+  ;;
+  ;; STAGING over one that is there: the stager's fields, then the bytes.
+  ;;
+  ;; Through 1.0.5 the three bytes went first, the lock before the state, and
+  ;; the fields after them, each in a write of its own. Cut after the first,
+  ;; a record stood as it was before a transaction whose other rows were
+  ;; there -- a delete lost, or an insert. Cut before the stamps, it was dead
+  ;; with no time of death, which alive_at read as alive. 7 of the 9 writes
+  ;; of every row a commit flipped were such a place (kill-check.cpp).
+  (func control_bytes ((const Control * c) (uint8_t * flags) (uint8_t * fields)) (out void)
+    (set (nth 0 flags) (cast uint8_t (+ CONTROL_CHUNK
+                                        (+ (cast int (-> c online_state)) (cast int (-> c online_lock))))))
+    (set (nth 1 flags) (cast uint8_t (+ CONTROL_CHUNK
+                                        (+ (cast int (-> c offline_state)) (cast int (-> c offline_lock))))))
+    (set (nth 2 flags) CONTROL_STANDALONE_CHUNK)
+    (memcpy (cast (void *) (+ fields 0)) (cast (const void *) (aof (-> c online_time))) 8)
+    (memcpy (cast (void *) (+ fields 8)) (cast (const void *) (aof (-> c transaction_id))) 8)
+    (memcpy (cast (void *) (+ fields 16)) (cast (const void *) (aof (-> c query_id))) 8)
+    (memcpy (cast (void *) (+ fields 24)) (cast (const void *) (aof (-> c reference_address))) 8)
+    (memcpy (cast (void *) (+ fields 32)) (cast (const void *) (aof (-> c modify_time))) 8)
+    (memcpy (cast (void *) (+ fields 40)) (cast (const void *) (aof (-> c create_time))) 8))
 
-      ;; a failed read poisons the stream and every write after it no-ops --
-      ;; writes clear first, exactly as the read accessors do
-      (if (not ((-> (-> m data_io) good)))
-          ((-> (-> m data_io) clear)))
-      ((-> (-> m data_io) seekp) (-> p address) std::ios::beg)
-      ((-> (-> m data_io) write_std_time) (cast time_t (-> c online_time)))
-      ((-> (-> m data_io) write_std_size) (cast size_t (-> c transaction_id)))
-      ((-> (-> m data_io) write_std_long) (cast int64_t (-> c query_id)))
-      ((-> (-> m data_io) write_std_long) (cast int64_t (-> c reference_address)))
-      ((-> (-> m data_io) write_std_time) (cast time_t (-> c modify_time)))
-      ((-> (-> m data_io) write_std_time) (cast time_t (-> c create_time)))))
+  ;; N bytes of B at AT, in one write. A failed read poisons the stream and
+  ;; every write after it no-ops -- writes clear first, exactly as the read
+  ;; accessors do
+  (func stream_put ((binarystream * io) (int64_t at) (const uint8_t * b) (int64_t n)) (out void)
+    (if (not ((-> io good))) ((-> io clear)))
+    ((-> io seekp) at std::ios::beg)
+    ((-> io write) (cast (const char *) b) n))
+
+  (func dump_control ((Memory * m) (const Pointer * p) (const Control * c)) (out void)
+    (let ((uint8_t flags [4])
+          (uint8_t fields [48]))
+      (control_bytes c flags fields)
+      (if (== (-> c online_lock) LOCK_NONE)
+          (block
+            (stream_put (-> m data_io) (+ (-> p address) 32) (+ fields 32) 16)
+            (stream_put (-> m hexmap_io) (+ (ptr_hexmap p) 1) (+ flags 1) 2)
+            (stream_put (-> m hexmap_io) (ptr_hexmap p) flags 1)
+            (stream_put (-> m data_io) (-> p address) fields 32))
+        (block
+          (stream_put (-> m data_io) (-> p address) fields 48)
+          (stream_put (-> m hexmap_io) (ptr_hexmap p) flags 3)))))
+
+  ;; A RECORD THAT WAS NOT THERE, its payload written already: its fields,
+  ;; the marks of its data chunks, and last the control in front of them, in
+  ;; one write. Cut anywhere before that one, its chunks are nobody's -- free,
+  ;; or data where a record should begin -- and the open frees them. Through
+  ;; 1.0.5 the control stood first, over chunks still marked free: the open's
+  ;; walk took the rest of the page for the record and left it, with every
+  ;; row of the killed transaction in it staged for good.
+  (decl) (func full_hexmap ((Memory * m) (const Pointer * p)) (out void))
+  (func record_begin ((Memory * m) (const Pointer * p) (const Control * c)) (out void)
+    (let ((uint8_t flags [4])
+          (uint8_t fields [48]))
+      (control_bytes c flags fields)
+      (stream_put (-> m data_io) (-> p address) fields 48)
+      (full_hexmap m p)
+      (stream_put (-> m hexmap_io) (ptr_hexmap p) flags 3)))
 
   ;; Two block reads instead of nine field reads: the stream's read_std_*
   ;; are host-order raw reads, so the 48-byte control area decodes with
@@ -1875,17 +1936,25 @@
 
   ;; writes a fresh page header: control chunks full, the rest free, the
   ;; hash key at the front, zeroes behind it
+  ;;
+  ;; THE PAGE, AND THEN ITS SLICE OF THE HEXMAP (1.0.6), the order a sync
+  ;; keeps too: whatever a process killed here leaves, the data file holds
+  ;; every page the hexmap describes, and the next open frees the page that
+  ;; has no slice (memory_open). It was the other way about: at the first
+  ;; page made after a sync, which cuts both files back to what was written,
+  ;; a kill between the two left a hexmap a page longer than its data file.
+  ;; That is what a store cut short looks like, and cocolog refuses one.
   (func allocate_page ((Memory * m) (const uint8_t * key) (int64_t address)) (out void)
-    (full_hexmap_at m (addr_hexmap address) PAGEFILE_CONTROL_COUNT)
-    (free_hexmap m (+ (addr_hexmap address) PAGEFILE_CONTROL_COUNT)
-                 (- (-> m hbpp) PAGEFILE_CONTROL_COUNT))
     ;; a failed read poisons the stream and every write after it no-ops --
     ;; writes clear first, exactly as the read accessors do
     (if (not ((-> (-> m data_io) good)))
         ((-> (-> m data_io) clear)))
     ((-> (-> m data_io) seekp) address std::ios::beg)
     ((-> (-> m data_io) write) (cast (char *) key) HASHKEY_SIZE)
-    ((-> (-> m data_io) fill_n) (cast size_t (- (-> m page_size) HASHKEY_SIZE)) (cast char 0)))
+    ((-> (-> m data_io) fill_n) (cast size_t (- (-> m page_size) HASHKEY_SIZE)) (cast char 0))
+    (full_hexmap_at m (addr_hexmap address) PAGEFILE_CONTROL_COUNT)
+    (free_hexmap m (+ (addr_hexmap address) PAGEFILE_CONTROL_COUNT)
+                 (- (-> m hbpp) PAGEFILE_CONTROL_COUNT)))
 
   ;; a page for KEY: a __FREE__ page rekeyed, or a fresh one appended.
   ;; DIVERGENCE (a fix): the original inserted the reused page into the
@@ -2355,12 +2424,11 @@
       (set (-> tl_txn pointer)
            (allocate m TRANSACTIONS_HASHKEY
                      (cast int64_t (+ (sizeof size_t) (sizeof time_t)))))
+      (write_transaction m (-> tl_txn id) (cast time_t 0))
       (let ((Control control))
         (control_clear (aof control))
         (set ($ control offline_state) ROW_INSERTED)
-        (dump_control m (aof (-> tl_txn pointer)) (aof control)))
-      (full_hexmap m (aof (-> tl_txn pointer)))
-      (write_transaction m (-> tl_txn id) (cast time_t 0)))
+        (record_begin m (aof (-> tl_txn pointer)) (aof control))))
     ;; open now: a default of SNAPSHOT reads as of this begin
     (snapshot_mark tl_txn))
 
@@ -2473,12 +2541,32 @@
             (return)))
       ;; scoped: reset() below can wait on the SERIALIZABLE gate and must
       ;; not hold the streams while it does
-      (let ((time_t settled . #'(cast time_t 0)))
+      ;;
+      ;; THE COMMIT WAITS FOR REAL TIME BEFORE IT TAKES ITS STAMP (1.0.6), so
+      ;; that nothing is on the disk with a time that has not come: see
+      ;; clock_settle. Through 1.0.5 it waited last, and a process killed in
+      ;; that wait, or before it, left a commit the next one could not see
+      ;; for as long as the lead lasted. A reader was told nothing false,
+      ;; since nobody had been told of the commit; a writer that began in
+      ;; that moment superseded rows that were already dead, and left both
+      ;; new versions alive. 30 killed writers of 150 left such a commit
+      ;; (kill-check.cpp).
+      ;;
+      ;; The streams are not held while it waits. The transaction's rows are,
+      ;; and at SERIALIZABLE its turn: whoever wants those waits with it, for
+      ;; the microseconds, or after a flush that outran the clock the
+      ;; milliseconds, that the commit itself takes longer by either way.
+      (let ((int64_t lead . #'(clock_ahead)))
+        (if (> lead 0)
+            (clock_settle (cast time_t (+ (mvccs_wall_micros) lead)))))
       (block
         (letin* ((streams (Streams m)))
-          ;; ONE stamp for the whole transaction
+          ;; ONE stamp for the whole transaction, taken under the guard: a
+          ;; reader that began before it is never to see these rows. What
+          ;; other threads drew of the clock while this one waited is waited
+          ;; for here, a microsecond or none, and nobody draws meanwhile
           (let ((time_t commit_time . #'(version_time)))
-            (set settled commit_time)
+            (clock_settle commit_time)
             ;; the intention, on disk before any control block moves
             (write_transaction m (-> t id) commit_time)
             (sync_disk m)
@@ -2519,20 +2607,9 @@
       ;; find it live, or it would break a commit mid-flight
       (transaction_retire (-> t id))
       (transaction_reset t)
-      (info! (fprintf stderr "mvccs[t%04zx] commit: txn %zu stamped %lld\n"
+      (info! (fprintf stderr "mvccs[t%04zx] commit: txn %zu\n"
                       (bitand (cast size_t (pthread_self)) 65535)
-                      (cast size_t (-> t id)) (cast llong settled)))
-      ;; AND ONLY NOW DOES THE COMMIT WAIT FOR REAL TIME TO REACH THE STAMP
-      ;; IT WROTE. The wait belongs LAST, after everything this transaction
-      ;; was holding is given back: the streams went with the block above,
-      ;; the live id with transaction_retire, and the SERIALIZABLE slot with
-      ;; transaction_reset -- which is a semaphore of ONE whose waiters poll
-      ;; at ten milliseconds, so a committer sleeping while still holding it
-      ;; would put its whole wait, rounded up to a poll, on every other
-      ;; writer. It was placed before these three when it was written and
-      ;; that was wrong; a wait that holds anything is a wait somebody else
-      ;; pays for. What it waits for is in clock_settle.
-      (clock_settle settled))))
+                      (cast size_t (-> t id))))))
 
   (func rollback_transaction ((Memory * m)) (out void)
     (dba_watch0 m "Rollback Transaction")
@@ -2626,11 +2703,13 @@
     (if (and (!= (-> c create_time) (cast time_t 0)) (> (-> c create_time) at))
         (return #f))
     ;; died at or before it -- but modify_time only MEANS died when the
-    ;; state says so (an in-place offline update stamps current rows)
+    ;; state says so (an in-place offline update stamps current rows). A
+    ;; death with no time is a death (1.0.6): a kill through 1.0.5 left it
+    ;; (dump_control), and so can a machine that stops, whose files keep
+    ;; what order they like. It was read as alive
     (if (and (or (== (-> c offline_state) ROW_UPDATED)
                  (== (-> c offline_state) ROW_DELETED))
-             (and (!= (-> c modify_time) (cast time_t 0))
-                  (<= (-> c modify_time) at)))
+             (<= (-> c modify_time) at))
         (return #f))
     (return #t))
 
@@ -3335,6 +3414,16 @@
   ;; ==================================================================
   ;; ISUD -- the staged writes
   ;; ==================================================================
+  ;; OBJ's payload into its record, which nothing names yet
+  (func payload_put ((Memory * m) (BaseTable * obj)) (out void)
+    ;; a failed read poisons the stream and every write after it no-ops --
+    ;; writes clear first, exactly as the read accessors do
+    (if (not ((-> (-> m data_io) good)))
+        ((-> (-> m data_io) clear)))
+    ((-> (-> m data_io) seekp) (ptr_data (aof (-> obj pointer))) std::ios::beg)
+    ((-> obj pack) (cof (-> m data_io))))
+
+  ;; the record of OBJ, its payload in place, staged as an insert
   (func control_insert ((Memory * m) (BaseTable * obj)) (out void)
     (stage_needs_transaction m)
     (dba_watch1 m "Control Insert" ($ (-> obj pointer) address))
@@ -3345,7 +3434,7 @@
       (set ($ control online_time) (version_time))
       (set ($ control transaction_id) (-> tl_txn id))
       (set ($ control query_id) (-> tl_txn query_id))
-      (dump_control m (aof (-> obj pointer)) (aof control))))
+      (record_begin m (aof (-> obj pointer)) (aof control))))
 
   ;; A WRITER HAS THE ROW BEFORE IT MAKES ANYTHING FOR IT (1.0.5). Answers
   ;; #f when there is nothing to write to: the row died while this waited for
@@ -3386,7 +3475,7 @@
       (set ($ control transaction_id) (-> tl_txn id))
       (set ($ control query_id) (-> tl_txn query_id))
       (set ($ control reference_address) ($ (-> old_obj pointer) address))
-      (dump_control m (aof (-> new_obj pointer)) (aof control))))
+      (record_begin m (aof (-> new_obj pointer)) (aof control))))
 
   (func control_delete ((Memory * m) (BaseTable * obj)) (out void)
     (dba_watch1 m "Control Delete" ($ (-> obj pointer) address))
@@ -3421,15 +3510,9 @@
     (letin* ((streams (Streams m)))
       (set (-> obj pointer) (allocate m hash_key ((-> obj pack_size))))
       (dba_watch1 m "Online Insert" ($ (-> obj pointer) address))
+      (payload_put m obj)
       (transaction_push m (aof (-> obj pointer)))
       (control_insert m obj)
-      (full_hexmap m (aof (-> obj pointer)))
-      ;; a failed read poisons the stream and every write after it no-ops --
-      ;; writes clear first, exactly as the read accessors do
-      (if (not ((-> (-> m data_io) good)))
-          ((-> (-> m data_io) clear)))
-      ((-> (-> m data_io) seekp) (ptr_data (aof (-> obj pointer))) std::ios::beg)
-      ((-> obj pack) (cof (-> m data_io)))
       ;; the row's index entries queue for the commit's bulk map
       (letin* ((row (RowScope))
                (defer (DeferScope (idx_defer_enabled))))
@@ -3451,16 +3534,10 @@
             (return)))
       (set (-> new_obj pointer) (allocate m hash_key ((-> new_obj pack_size))))
       (dba_watch2 m "Online Update" ($ (-> old_obj pointer) address) ($ (-> new_obj pointer) address))
+      (payload_put m new_obj)
       (transaction_push m (aof (-> old_obj pointer)))
       (transaction_push m (aof (-> new_obj pointer)))
       (control_update m old_obj new_obj)
-      (full_hexmap m (aof (-> new_obj pointer)))
-      ;; a failed read poisons the stream and every write after it no-ops --
-      ;; writes clear first, exactly as the read accessors do
-      (if (not ((-> (-> m data_io) good)))
-          ((-> (-> m data_io) clear)))
-      ((-> (-> m data_io) seekp) (ptr_data (aof (-> new_obj pointer))) std::ios::beg)
-      ((-> new_obj pack) (cof (-> m data_io)))
       (letin* ((row (RowScope)))
         ((-> old_obj unmap) (cast (void *) m))
         (letin* ((defer (DeferScope (idx_defer_enabled))))
@@ -3493,39 +3570,32 @@
     ;; the hexmap marking first, so a process that died between the two
     ;; flushes left an ALLOCATED record whose bytes were never written --
     ;; zeros, which for a node decode as a keys head of 0: the torn link
-    ;; the C++ twin measured twice. The payload and the control block both
-    ;; live in the data file, so they land together under ONE flush before
-    ;; the hexmap marking goes durable: a death before the marking leaves
-    ;; bytes nothing points at, a death after it a complete record.
-    ;; a failed read poisons the stream and every write after it no-ops --
-    ;; writes clear first, exactly as the read accessors do
-    (if (not ((-> (-> m data_io) good)))
-        ((-> (-> m data_io) clear)))
-    ((-> (-> m data_io) seekp) (ptr_data (aof (-> obj pointer))) std::ios::beg)
-    ((-> obj pack) (cof (-> m data_io)))
+    ;; the C++ twin measured twice. The payload and the control's fields both
+    ;; live in the data file, and record_begin writes the hexmap after them:
+    ;; a death before the control stands leaves bytes nothing points at, a
+    ;; death after it a complete record.
+    (payload_put m obj)
+    ;; REAL TIME, AND NO STAMP OF THE VERSION CLOCK (1.0.6), here and in
+    ;; offline_update: nobody judges such a record by its times against
+    ;; another's, and a stamp apiece for every node and key a flush wrote is
+    ;; what pushed the clock ahead of real time, for the commit to wait out
+    ;; (clock_settle)
     (let ((Control control))
       (control_clear (aof control))
       (set ($ control offline_state) ROW_INSERTED)
-      (set ($ control create_time) (version_time))
-      (dump_control m (aof (-> obj pointer)) (aof control)))
+      (set ($ control create_time) (cast time_t (mvccs_wall_micros)))
+      (record_begin m (aof (-> obj pointer)) (aof control)))
     ((-> (-> m data_io) flush))
-    (full_hexmap m (aof (-> obj pointer)))
     ((-> (-> m hexmap_io) flush)))
 
   (func offline_update ((Memory * m) (BaseTable * obj)) (out void)
     (dba_watch1 m "Offline Update" ($ (-> obj pointer) address))
     (bt_cache_forget m ($ (-> obj pointer) address))
-    (let ((Control control))
-      (control_clear (aof control))
-      (load_control m (aof (-> obj pointer)) (aof control))
-      (set ($ control modify_time) (version_time))
-      (dump_control m (aof (-> obj pointer)) (aof control)))
-    ;; a failed read poisons the stream and every write after it no-ops --
-    ;; writes clear first, exactly as the read accessors do
-    (if (not ((-> (-> m data_io) good)))
-        ((-> (-> m data_io) clear)))
-    ((-> (-> m data_io) seekp) (ptr_data (aof (-> obj pointer))) std::ios::beg)
-    ((-> obj pack) (cof (-> m data_io)))
+    ;; the one field of its control that changes
+    (let ((time_t now . #'(cast time_t (mvccs_wall_micros))))
+      (stream_put (-> m data_io) (+ ($ (-> obj pointer) address) 32)
+                  (cast (const uint8_t *) (aof now)) 8))
+    (payload_put m obj)
     ((-> (-> m hexmap_io) flush))
     ((-> (-> m data_io) flush)))
 
@@ -3691,8 +3761,12 @@
   ;; ==================================================================
   (struct TxnSeen
     (member size_t id)
+    ;; its intention; 0 with none, and CUT_WRITER when it had none and had
+    ;; staged rows, which is written over the 0 before they are taken back
     (member time_t commit_time)
+    (member Pointer ptr)
     (member TxnSeen * next))
+  (var const int64_t CUT_WRITER . -1)
 
   (struct InitCtx
     (member Memory * m)
@@ -3710,17 +3784,52 @@
       (let ((TxnSeen * t . #'(new* TxnSeen)))
         (set (-> t id) transaction_id)
         (set (-> t commit_time) commit_time)
+        (set (-> t ptr) (cof p))
         (set (-> t next) (-> ctx seen))
         (set (-> ctx seen) t))
       (return #t))))
 
+  (func cut_mark_add ((CutMark ** list) (const uint8_t * key) (int64_t address)) (out void)
+    (let ((CutMark * k . #'(new* CutMark)))
+      (set (-> k key) key)
+      (set (-> k address) address)
+      (set (-> k next) (cof list))
+      (set (cof list) k)))
+
   (func initialize_spent_cb ((void * c) (Pointer * p)) (out bool)
     (let ((InitCtx * ctx . #'(cast (InitCtx *) c))
-          (DeadList * d . #'(new* DeadList)))
-      (set (-> d ptr) (cof p))
-      (set (-> d next) (-> ctx spent))
-      (set (-> ctx spent) d)
+          (Memory * m . #'(-> ctx m))
+          (time_t commit_time . 0))
+      ;; the mark of a writer cut is no spent record: it stays until the
+      ;; tables are mended (memory_mended)
+      ((-> (-> m data_io) seekg) (+ (ptr_data p) 8) std::ios::beg)
+      ((-> (-> m data_io) read_std_time) commit_time)
+      (if (== (cast int64_t commit_time) CUT_WRITER)
+          (block
+            (cut_mark_add (aof (-> m cut_marks)) TRANSACTIONS_HASHKEY (-> p address))
+            (return #t)))
+      (let ((DeadList * d . #'(new* DeadList)))
+        (set (-> d ptr) (cof p))
+        (set (-> d next) (-> ctx spent))
+        (set (-> ctx spent) d))
       (return #t)))
+
+  ;; a row under KEY was staged by a transaction that never recorded its
+  ;; intention, whose record is ITS: said on the disk first, because the row
+  ;; about to be taken back is all that says it now, and this process may be
+  ;; killed too
+  (func cut_note ((Memory * m) (TxnSeen * its) (const uint8_t * key)) (out void)
+    (if (and (!= its nil) (== (-> its commit_time) (cast time_t 0)))
+        (let ((int64_t cut . CUT_WRITER))
+          (stream_put (-> m data_io) (+ (ptr_data (aof (-> its ptr))) 8)
+                      (cast (const uint8_t *) (aof cut)) 8)
+          (set (-> its commit_time) (cast time_t CUT_WRITER))))
+    (if (== (-> m cut) 0) (set (-> m cut) 1))
+    (let ((CutMark * k . #'(-> m cut_tables)))
+      (while (!= k nil)
+        (if (== (memcmp (-> k key) key (cast size_t HASHKEY_SIZE)) 0) (return))
+        (set k (-> k next))))
+    (cut_mark_add (aof (-> m cut_tables)) (intern_key key) 0))
 
   ;; ------------------------------------------------------------------
   ;; THE OPEN'S WALK READS A PAGE'S HEXMAP ONCE. It read a byte a chunk
@@ -3793,6 +3902,16 @@
               (if (== (bitand b 64) 64) (set stop 1))))))
       (return count)))
 
+  ;; the chunks from FROM to TO are free, of KEY's page: one span of the free
+  ;; list, and one run in the hexmap, written so where JOINED says that it was
+  ;; several, or was no run
+  (func open_span_free ((Memory * m) (const uint8_t * key) (int64_t from) (int64_t to) (int joined)) (out void)
+    (if (== joined 1)
+        (block
+          (free_hexmap m (addr_hexmap from) (/ (- to from) CHUNK_SIZE))
+          ((-> (-> m hexmap_io) flush))))
+    (free_list_insert m key from (- to from)))
+
   (func memory_initialize ((Memory * m)) (out void)
     ;; every page's hash key into the page list
     (let ((int64_t i . 0))
@@ -3830,6 +3949,12 @@
       (set ($ ctx seen) nil)
       (set ($ ctx spent) nil)
       (cursor_walk m TRANSACTIONS_HASHKEY nil (cast (void *) (aof ctx)) initialize_txn_cb)
+      ;; one an earlier open found, and nobody has mended: which tables it
+      ;; meant went with its rows
+      (let ((TxnSeen * t . #'($ ctx seen)))
+        (while (!= t nil)
+          (if (== (cast int64_t (-> t commit_time)) CUT_WRITER) (set (-> m cut) 2))
+          (set t (-> t next))))
 
       ;; walk every page: finish uncommitted records the way their
       ;; transaction's intention says; register every hole -- from the
@@ -3845,7 +3970,11 @@
                 (bool is_data . #f)
                 (RowState online_state . ROW_NONE)
                 (RowLock online_lock . LOCK_NONE)
-                (Control control))
+                (Control control)
+                ;; the free span in hand: where it began, -1 with none, and
+                ;; whether its marks are to be written as one run's
+                (int64_t span . -1)
+                (int joined . 0))
             (control_clear (aof control))
             (set havail (hex_slice_read m hbase hlen hbuf))
             ;; A CONTENT TEAR IS SALVAGED, NOT REFUSED. A kill can catch the
@@ -3877,13 +4006,21 @@
                         (block
                           ((-> hio clear))
                           break))))
+                ;; TWO FREE SPANS NEVER TOUCH (1.0.6). free_pointer takes
+                ;; every free chunk beside a record it frees for ONE span of
+                ;; the list, so a second one listed there stays in the list
+                ;; and is handed out again under whatever has it then.
+                ;; Whatever here is free or nobody's, side by side, is one
+                ;; span, listed when a record or the page's end closes it.
+                ;;
                 ;; DATA WHERE A RECORD SHOULD BEGIN IS NOBODY'S (1.0.5): what
                 ;; an update whose row was gone left through 1.0.4 (see
-                ;; RECORD_BEGINS). Free again from here on.
+                ;; RECORD_BEGINS), and a record cut in the making since
+                ;; (record_begin). Free again from here on.
                 (if (== (bitand head_byte RECORD_BEGINS) 128)
                     (let ((int64_t stray . #'(stray_data_count m begin_address end_address)))
-                      (free_hexmap m (addr_hexmap begin_address) stray)
-                      (free_list_insert m (-> e key) begin_address (* stray CHUNK_SIZE))
+                      (if (< span 0) (set span begin_address))
+                      (set joined 1)
                       (set begin_address (+ begin_address (* stray CHUNK_SIZE)))
                       continue))
                 (set is_data (== (bitand head_byte 128) 128))
@@ -3896,38 +4033,67 @@
                                         (aof is_data) (aof online_state) (aof online_lock)))))
                 (if is_data
                     (block
+                      (if (>= span 0)
+                          (block
+                            (open_span_free m (-> e key) span begin_address joined)
+                            (set span -1)
+                            (set joined 0)))
                       (if (!= online_lock LOCK_NONE)
                           (block
                             (load_control m (aof pointer) (aof control))
                             (let ((TxnSeen * t . #'($ ctx seen))
+                                  (TxnSeen * its . nil)
                                   (bool resolved . #f))
                               (while (and (!= t nil) (not resolved))
-                                (if (and (== (-> t id) ($ control transaction_id))
-                                         (> (-> t commit_time) (cast time_t 0)))
+                                (if (== (-> t id) ($ control transaction_id))
                                     (block
-                                      (commit_pointer m (aof pointer) (-> t commit_time))
-                                      (set resolved #t)))
+                                      (set its t)
+                                      (if (> (-> t commit_time) (cast time_t 0))
+                                          (block
+                                            (commit_pointer m (aof pointer) (-> t commit_time))
+                                            (set resolved #t)))))
                                 (set t (-> t next)))
                               (if (not resolved)
-                                  (rollback_pointer m (aof pointer))))
+                                  (block
+                                    ;; a reader's lock is no writer's work
+                                    (if (!= online_state ROW_NONE)
+                                        (cut_note m its (-> e key)))
+                                    (rollback_pointer m (aof pointer)))))
                             ;; settling wrote the hexmap: the slice again
                             (set havail (hex_slice_read m hbase hlen hbuf))))
                       (set begin_address (+ begin_address (ptr_actual_size (aof pointer)))))
                   ;; a free run is not a record: measure it from the hexmap
                   (let ((int64_t run . #'(free_run_count_slice hbuf havail j begin_address end_address)))
                     (if (< run 0) (set run (free_run_count m begin_address end_address)))
+                    ;; A CONTROL WITH NO RECORD BEHIND IT: its chunks are
+                    ;; marked and the next are free, which is a record cut in
+                    ;; the making through 1.0.5. The walk used to end here and
+                    ;; leave the rest of the page as it was, staged rows and
+                    ;; all. Its three chunks are nobody's
                     (if (<= run 0)
-                        (set begin_address end_address)   ;; must advance
-                      (block
-                        (free_list_insert m (-> e key) begin_address (* run CHUNK_SIZE))
-                        ;; AND KEEP WALKING: free space is not always the tail
-                        (set begin_address (+ begin_address (* run CHUNK_SIZE))))))))))
+                        (block
+                          (set run 1)
+                          (while (and (< run CONTROL_COUNT)
+                                      (and (< (+ begin_address (* run CHUNK_SIZE)) end_address)
+                                           (and (< (+ j run) havail)
+                                                (== (bitand (nth (+ j run) hbuf) RECORD_BEGINS) RECORD_BEGINS))))
+                            (set run (+ run 1)))
+                          (set joined 1)))
+                    (if (>= span 0) (set joined 1) (set span begin_address))
+                    ;; AND KEEP WALKING: free space is not always the tail
+                    (set begin_address (+ begin_address (* run CHUNK_SIZE))))))))
+                (if (>= span 0)
+                    (block
+                      (open_span_free m (-> e key) span end_address joined)
+                      (set span -1)))
                 (cast void 0))
               (catch ((const ZiguratException & ex))
                 (cast void ex)
                 (warn! (fprintf stderr "mvccs[t%04zx] open: a torn record at %lld salvaged -- %s\n"
                                 (bitand (cast size_t (pthread_self)) 65535)
                                 (cast llong begin_address) (($ ex what))))
+                ;; with the free span that stood before it
+                (if (>= span 0) (set begin_address span))
                 (if (< begin_address end_address)
                     (let ((int64_t remaining . #'(/ (- end_address begin_address) CHUNK_SIZE)))
                       ((-> (-> m hexmap_io) clear))
@@ -4021,6 +4187,9 @@
     (intern_key DOOMED_HASHKEY)
     (set (-> m page_moves) 0)
     (set (-> m doomed_at) 0)
+    (set (-> m cut) 0)
+    (set (-> m cut_tables) nil)
+    (set (-> m cut_marks) nil)
     (set (nth 0 (-> m rd_hex_path)) (cast char 0))
     (set (nth 0 (-> m rd_data_path)) (cast char 0))
     ;; writer-preferring where the platform offers it: eight pollers
@@ -4680,6 +4849,7 @@
       (set ($ v value) value)
       (set ($ v next_address) (-> key values_address))
       (set ($ v pointer) (allocate m (-> idx hash_key) 16))
+      (payload_put m (cast (BaseTable *) (aof v)))
 
       ;; transactional, unlike the nodes and keys: the entry must roll
       ;; back with the row it indexes
@@ -4688,18 +4858,10 @@
             (control_clear (aof control))
             (set ($ control offline_state) ROW_INSERTED)
             (set ($ control create_time) (cast time_t tl_offline_values))
-            (dump_control m (aof ($ v pointer)) (aof control)))
+            (record_begin m (aof ($ v pointer)) (aof control)))
         (block
           (transaction_push m (aof ($ v pointer)))
           (control_insert m (cast (BaseTable *) (aof v)))))
-
-      (full_hexmap m (aof ($ v pointer)))
-      ;; a failed read poisons the stream and every write after it no-ops --
-      ;; writes clear first, exactly as the read accessors do
-      (if (not ((-> (-> m data_io) good)))
-          ((-> (-> m data_io) clear)))
-      ((-> (-> m data_io) seekp) (ptr_data (aof ($ v pointer))) std::ios::beg)
-      (($ v pack) (cof (-> m data_io)))
 
       (set (-> key values_address) ($ ($ v pointer) address))
       (offline_update m (cast (BaseTable *) key))))
@@ -5743,11 +5905,21 @@
   ;; (bench/delete-bench.cpp): 0.09 ms a row with the mark intact, 1.37
   ;; with a sequence-keyed index beside it; in the server, 82% of a
   ;; forget_clauses inside this walk, 3.8 ms a row on a fresh base and
-  ;; 16.6 with 14000 dead links. So the slot is chosen by the INDEX (its
-  ;; address), with four sub-slots by key so a statement that alternates
-  ;; between a few keys of one index keeps a mark for each; an index's
-  ;; own keys can evict only its own marks, and a miss still costs work,
-  ;; never an entry.
+  ;; 16.6 with 14000 dead links. So the slot is chosen by the INDEX, with
+  ;; four sub-slots by key so a statement that alternates between a few
+  ;; keys of one index keeps a mark for each; an index's own keys can evict
+  ;; only its own marks, and a miss still costs work, never an entry.
+  ;;
+  ;; AND AN INDEX'S PLACE IS ITS OWN (1.0.6), given out in the order a
+  ;; thread comes to its trees. Through 1.0.5 it was six bits of the index's
+  ;; address. A composite index's lower levels are structs on the stack
+  ;; (bt_dependent), which stands somewhere else in every process, so in
+  ;; one or two of a hundred the level that held the long chain shared its
+  ;; place with a sequence's index, and lost its mark every fourth row: a
+  ;; delete of 20 000 rows took 15 seconds there, and 0.2 in every other
+  ;; (ageing-test.cpp puts the index at each of the 64 places). The
+  ;; trees below a composite's first level share that struct's address by
+  ;; turns, so a tree is told by its root too.
   (struct UnmapMark
     (member size_t txn)
     (member BTreeIndex * idx)
@@ -5755,10 +5927,30 @@
     (member int64_t addr)
     (member int64_t swaps))        ;; none moved since, or it names a tree gone
   (thread-local) (var UnmapMark tl_unmap_marks [256])
+  ;; whose the 64 places of four are, and which is given out next once all are
+  (struct UnmapOwner
+    (member BTreeIndex * idx)
+    (member int64_t root))
+  (thread-local) (var UnmapOwner tl_unmap_owners [64])
+  (thread-local) (var int tl_unmap_next . 0)
 
   (func unmap_mark_slot ((BTreeIndex * idx) (int64_t k)) (out int)
-    (return (cast int (+ (* (bitand (>> (cast size_t idx) 4) 63) 4)
-                         (bitand k 3)))))
+    (let ((int g . 0)
+          (int64_t root . #'(-> idx root_address)))
+      (while (and (< g 64)
+                  (or (!= ($ (nth g tl_unmap_owners) idx) idx)
+                      (!= ($ (nth g tl_unmap_owners) root) root)))
+        (set g (+ g 1)))
+      (if (== g 64)
+          (block
+            (set g tl_unmap_next)
+            (set tl_unmap_next (% (+ g 1) 64))
+            (set ($ (nth g tl_unmap_owners) idx) idx)
+            (set ($ (nth g tl_unmap_owners) root) root)
+            ;; the marks of whoever had it name another tree's entries
+            (for ((int i . 0)) (< i 4) ((++ i))
+              (set ($ (nth (+ (* g 4) i) tl_unmap_marks) addr) -1))))
+      (return (cast int (+ (* g 4) (bitand k 3))))))
 
   (struct BTUnmapCtx (member int64_t value) (member BTreeIndex * idx) (member int64_t found))
   (func bt_unmap_vcb ((void * c) (int64_t counter) (BTValue * v)) (out bool)
@@ -8632,12 +8824,8 @@
   ;; OBJ written once at its pointer, its control as C says
   (func record_put ((Memory * m) (BaseTable * obj) (const Control * c)) (out void)
     (bt_cache_forget m ($ (-> obj pointer) address))
-    (if (not ((-> (-> m data_io) good)))
-        ((-> (-> m data_io) clear)))
-    ((-> (-> m data_io) seekp) (ptr_data (aof (-> obj pointer))) std::ios::beg)
-    ((-> obj pack) (cof (-> m data_io)))
-    (dump_control m (aof (-> obj pointer)) c)
-    (full_hexmap m (aof (-> obj pointer))))
+    (payload_put m obj)
+    (record_begin m (aof (-> obj pointer)) c))
 
   ;; the entry of row R, as its row stands
   (func trunc_control ((const TruncRow * r) (Control * c)) (out void)
@@ -8975,6 +9163,120 @@
       (set ($ t twice) 0)
       (trunc_run (aof t) indexes)
       (return ($ t twice))))
+
+  ;; ==================================================================
+  ;; A WRITER CUT IN THE MIDDLE OF A TREE (1.0.6)
+  ;;
+  ;; A key put in a tree is several records written in place -- its
+  ;; neighbours' links, the node's count, and for a split a dozen more. A
+  ;; process killed between two of them leaves a tree that is neither the
+  ;; old one nor the new, and no order of the writes would change that. Its
+  ;; ROWS are whole whatever the moment (dump_control, record_begin), and an
+  ;; index is built from them in a fraction of a second (TRUNCATE, above). So
+  ;; nothing is paid for it while the store is written: the open says that a
+  ;; writer was cut, and whoever opened the store rebuilds.
+  ;;
+  ;; HOW THE OPEN KNOWS. A tree is written while the rows it is for stand
+  ;; staged, and before their transaction records its intention
+  ;; (idx_pending_apply, at the latest). So a staged row whose transaction has
+  ;; no intention is the sign, and its table the one whose trees may be cut.
+  ;; A commit cut after its intention had finished with the trees: the open
+  ;; finishes its rows, and there is nothing to rebuild.
+  ;;
+  ;; IT IS SAID ON THE DISK TOO, in the cut transaction's own record
+  ;; (CUT_WRITER), before the first of its rows is taken back, and stands
+  ;; there until memory_mended: an open killed before it had rebuilt leaves
+  ;; the next one the same news. That one no longer knows the tables, and
+  ;; every one is meant.
+  ;; ==================================================================
+
+  ;; whether the open found a writer cut: 0 no, 1 or 2 yes
+  (func memory_cut ((Memory * m)) (out int) (return (-> m cut)))
+
+  ;; whether the trees of the table under KEY may be cut
+  (func table_cut ((Memory * m) (const uint8_t * key)) (out int)
+    (if (== (-> m cut) 0) (return 0))
+    (if (== (-> m cut) 2) (return 1))
+    (let ((CutMark * k . #'(-> m cut_tables)))
+      (while (!= k nil)
+        (if (== (memcmp (-> k key) key (cast size_t HASHKEY_SIZE)) 0) (return 1))
+        (set k (-> k next))))
+    (return 0))
+
+  ;; every table that was cut has its indexes again: the marks go
+  (func memory_mended ((Memory * m)) (out void)
+    (if (== (-> m cut) 0) (return))
+    (letin* ((streams (Streams m)))
+      (while (!= (-> m cut_marks) nil)
+        (let ((CutMark * k . #'(-> m cut_marks))
+              (Pointer p . #'(pointer_make TRANSACTIONS_HASHKEY (-> k address)
+                                           (cast int64_t (+ (sizeof size_t) (sizeof time_t))))))
+          (free_pointer m (aof p))
+          (set (-> m cut_marks) (-> k next))
+          (delete* k)))
+      (while (!= (-> m cut_tables) nil)
+        (let ((CutMark * k . #'(-> m cut_tables)))
+          (set (-> m cut_tables) (-> k next))
+          (delete* k)))
+      (set (-> m cut) 0)
+      ((-> (-> m hexmap_io) flush))
+      ((-> (-> m data_io) flush))
+      (cast void 0)))
+
+  ;; THE TABLES OF THE COMPILED OBJECTS in this process, each with what names
+  ;; its indexes and what maps a row of it, as truncate_table takes them. An
+  ;; object says so as it is loaded, so that a server can mend a store
+  ;; without knowing one of them.
+  (struct TableEntry
+    (member const uint8_t * key)
+    (member func indexes ((void * mm)) (out void))
+    (member func remap ((void * c) (Pointer * p)) (out void))
+    (member TableEntry * next))
+  (var pthread_mutex_t tables_access . PTHREAD_MUTEX_INITIALIZER)
+  (var TableEntry * g_tables . nil)
+
+  (func table_register ((const uint8_t * key)
+                        (func indexes ((void * mm)) (out void))
+                        (func remap ((void * c) (Pointer * p)) (out void))) (out void)
+    (let ((TableEntry * e . #'(new* TableEntry)))
+      (set (-> e key) key)
+      (set (-> e indexes) indexes)
+      (set (-> e remap) remap)
+      (letin* ((hold (MutexGuard (aof tables_access))))
+        (set (-> e next) g_tables)
+        (set g_tables e)
+        (cast void 0))))
+
+  ;; the object whose KEY it is -- its address, not its bytes: a table
+  ;; compiled again is another object with the same ones -- is unloaded
+  (func table_unregister ((const uint8_t * key)) (out void)
+    (letin* ((hold (MutexGuard (aof tables_access))))
+      (let ((TableEntry * prev . nil)
+            (TableEntry * e . #'g_tables))
+        (while (!= e nil)
+          (if (== (-> e key) key)
+              (block
+                (if (== prev nil) (set g_tables (-> e next)) (set (-> prev next) (-> e next)))
+                (delete* e)
+                break))
+          (set prev e)
+          (set e (-> e next))))
+      (cast void 0)))
+
+  ;; the store mended by the tables registered: how many were rebuilt. For
+  ;; the one thread that opened it, before anybody reads
+  (func tables_mend ((Memory * m)) (out int64_t)
+    (let ((int64_t n . 0))
+      (if (== (-> m cut) 0) (return 0))
+      (let ((TableEntry * e . #'g_tables))
+        (while (!= e nil)
+          (if (== (table_cut m (-> e key)) 1)
+              (block
+                (rebuild_indexes m (-> e key) (-> e indexes) (-> e remap))
+                (set n (+ n 1))))
+          (set e (-> e next))))
+      (memory_mended m)
+      (return n)))
 
   ;; ==================================================================
   ;; The singleton registry -- the rest of Globals: the store's two
@@ -9349,6 +9651,7 @@
            (iupd    (INTERN (CONCATENATE 'STRING sname "_update")))
            (idel    (INTERN (CONCATENATE 'STRING sname "_delete")))
            (itrunc  (INTERN (CONCATENATE 'STRING sname "_truncate")))
+           (imend   (INTERN (CONCATENATE 'STRING sname "_mend")))
            (iremap  (INTERN (CONCATENATE 'STRING sname "_remap")))
            ;; a 20-byte digest of the table's SQL name, derived in Lisp.
            ;; DIVERGENCE: the real engine uses SHA-1; equality and
@@ -9495,7 +9798,15 @@
         ;; the dead rows freed and the indexes rebuilt, in one hold and
         ;; beside whoever else is at work: "TRUNCATE BESIDE OTHER SESSIONS"
         (func ,itrunc ((Memory * m)) (out size_t)
-          (return (truncate_table m (,kname) ($ ,hooksvar on_truncate) ,iremap))))))
+          (return (truncate_table m (,kname) ($ ,hooksvar on_truncate) ,iremap)))
+
+        ;; its indexes rebuilt where the open found a writer cut in it, once
+        ;; each is attached: whether they were. memory_mended after the last
+        ;; table
+        (func ,imend ((Memory * m)) (out int)
+          (if (== (table_cut m (,kname)) 0) (return 0))
+          (rebuild_indexes m (,kname) ($ ,hooksvar on_truncate) ,iremap)
+          (return 1)))))
 
   ;; ==================================================================
   ;; defindex -- the index tier's counterpart to deftable. Where the C++

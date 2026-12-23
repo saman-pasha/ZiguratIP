@@ -129,6 +129,22 @@ int64_t rebuild_indexes (Memory * m, const uint8_t * table_key,
                          void (*indexes) (void *),
                          void (*remap) (void *, Pointer *));
 
+// A WRITER KILLED in the middle of its work leaves its rows whole and may
+// leave a tree cut ("A WRITER CUT IN THE MIDDLE OF A TREE"). memory_open says
+// so and rebuilds nothing: it knows no table. memory_cut: whether it found
+// one, 0 no. table_cut: whether this table is meant. A consumer that knows
+// its tables rebuilds those (rebuild_indexes) before anybody reads, and then
+// says memory_mended. One that does not has them registered by the compiled
+// objects as they are loaded, and calls tables_mend, which does all of it and
+// answers how many it rebuilt.
+int memory_cut (Memory * m);
+int table_cut (Memory * m, const uint8_t * table_key);
+void memory_mended (Memory * m);
+void table_register (const uint8_t * table_key, void (*indexes) (void *),
+                     void (*remap) (void *, Pointer *));
+void table_unregister (const uint8_t * table_key);
+int64_t tables_mend (Memory * m);
+
 // the guarded cursor: visibility judged inside, streams handled inside,
 // the callback handed each visible row's pointer
 void engine_cursor (Memory * m, const uint8_t * hash_key, void * ctx,

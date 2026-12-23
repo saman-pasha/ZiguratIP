@@ -25,6 +25,9 @@
 //      next cycle's writes land in them, so the store's high-water
 //      mark stops moving. This one is byte-deterministic: no clock in
 //      it at all.
+//   6. A MASS DELETE WALKS A KEY'S ENTRIES ONCE, wherever its table's
+//      indexes stand in memory. Counted in reads of the data file, no
+//      clock either.
 //
 // TIMING HONESTY: wall clock, best-of-five per measurement, and every
 // ratio threshold generous (3x) -- the point is to tell FLAT from
@@ -32,9 +35,12 @@
 // over scheduler noise. The structural checks (counts, convergence,
 // the plateau) carry the parts of the claim a clock cannot.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <new>
+#include <streambuf>
 #include <string>
 #include <sys/stat.h>
 #include <vector>
@@ -195,6 +201,92 @@ static long reclaim () {
   return gone;
 }
 
+// ---- 6. a mass delete, and where its indexes stand ---------------------------
+//
+// The rows of one key are deleted in the order its entries are chained, and
+// each delete goes on from where the last one ended: the engine keeps that
+// place for each tree (tl_unmap_marks). Through 1.0.5 the place was chosen by
+// six bits of the index's address, and a composite index's lower tree stands on
+// the stack: in one or two processes of a hundred it fell on the place of a
+// sequence's index, lost its mark every fourth row, and a delete of 20 000
+// rows took 15 seconds where it takes 0.2. Here the sequence's index is put at
+// each of the 64 places, one of which is the lower tree's. And rows of two keys
+// deleted by turns: their lower trees stand at one address, and are two.
+static long reads = 0;
+class countbuf : public std::streambuf {
+  std::streambuf* to;
+public:
+  explicit countbuf (std::streambuf* b) : to(b) {}
+protected:
+  std::streamsize xsgetn (char* s, std::streamsize n) override { reads++; return to->sgetn(s, n); }
+  std::streamsize xsputn (const char* s, std::streamsize n) override { return to->sputn(s, n); }
+  int_type overflow (int_type c) override { return to->sputc(traits_type::to_char_type(c)); }
+  int_type underflow () override { return to->sgetc(); }
+  int_type uflow () override { return to->sbumpc(); }
+  pos_type seekoff (off_type o, std::ios_base::seekdir d, std::ios_base::openmode m) override { return to->pubseekoff(o, d, m); }
+  pos_type seekpos (pos_type p, std::ios_base::openmode m) override { return to->pubseekpos(p, m); }
+  int sync () override { return to->pubsync(); }
+};
+
+static uint8_t MARK_KEY[20]   = {0xa9,0xe1,0x97,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17};
+static uint8_t MARK_ID[20]    = {0xa9,0xe1,0x98,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17};
+static uint8_t MARK_PAIR[20]  = {0xa9,0xe1,0x99,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17};
+static uint8_t MARK_LOWER[20] = {0xa9,0xe1,0x9a,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17};
+static BTreeIndex* by_id;
+static BTreeIndex by_pair;
+
+struct Mark : public BaseTable {
+  int64_t id = 0, grp = 7, kind = 2;
+  int64_t pack_size () override { return 24; }
+  void pack (Zigurat::binarystream& io) override { io.write_std_long(id); io.write_std_long(grp); io.write_std_long(kind); }
+  void unpack (Zigurat::binarystream& io) override { io.read_std_long(id); io.read_std_long(grp); io.read_std_long(kind); }
+  void map (void*) override   { int64_t ks[2] = { grp, kind }; bt_map(by_id, id, pointer.address); bt_map_multi(&by_pair, ks, pointer.address); }
+  void unmap (void*) override { int64_t ks[2] = { grp, kind }; bt_unmap(by_id, id, pointer.address); bt_unmap_multi(&by_pair, ks, pointer.address); }
+};
+
+static void attach (BTreeIndex* x, const char* name, uint8_t* key, int64_t cat, int64_t unique, int64_t levels, uint8_t* lower) {
+  x->m = MEM; x->name = name; x->hash_key = intern_key(key); x->table_key = MARK_KEY;
+  x->catalogue_id = cat; x->is_unique = unique; x->branching_factor = 65; x->min_degree = 64; x->max_degree = 128;
+  x->root_address = -1; x->record_pointer = pointer_null(); x->levels = levels;
+  x->is_dependent = 0; x->dep_hash_key = lower ? intern_key(lower) : nullptr;
+  bt_select_record(x);
+}
+
+static bool mark_cb (void* u, Pointer* p) { Mark r; r.pointer = *p; read_row(MEM, &r); ((std::vector<Mark>*)u)->push_back(r); return true; }
+
+// reads a row, of 300 rows deleted, their keys KEYS by turns
+static double mass_delete (int keys) {
+  const int ROWS = 300; static int64_t next = 1;
+  begin_transaction(MEM);
+  for (int i = 0; i < ROWS; i++) { Mark r; r.id = next++; r.grp = 7 + i % keys; online_insert(MEM, MARK_KEY, &r); }
+  commit_transaction(MEM);
+  begin_transaction(MEM);
+  std::vector<Mark> rows; bt_cursor_rows_deep(&by_pair, &rows, mark_cb);
+  std::sort(rows.begin(), rows.end(), [] (const Mark& a, const Mark& b) { return a.id > b.id; });
+  if (rows.size() != (size_t)ROWS) { printf("FAIL %zu rows of %d to delete\n", rows.size(), ROWS); failures++; }
+  reads = 0;
+  for (Mark& r : rows) online_delete(MEM, &r);
+  const double cost = (double)reads / ROWS;
+  commit_transaction(MEM);
+  return cost;
+}
+
+static void mass_deletes () {
+  alignas(BTreeIndex) static char room[sizeof(BTreeIndex) + 64 * 16];
+  std::vector<double> cost;
+  attach(&by_pair, "IDX_MARK_PAIR", MARK_PAIR, 0xa9e198, 0, 2, MARK_LOWER);
+  for (int place = 0; place < 64; place++) {
+    by_id = new (room + place * 16) BTreeIndex();
+    attach(by_id, "IDX_MARK_ID", MARK_ID, 0xa9e197, 1, 1, nullptr);
+    cost.push_back(mass_delete(1));
+  }
+  std::sort(cost.begin(), cost.end());
+  const double turns = mass_delete(2);
+  printf("     reads a row deleted: %.1f at the median place, %.1f at the dearest, %.1f of two keys by turns\n", cost[32], cost[63], turns);
+  check_under("a mass delete costs the same wherever an index stands", cost[63] / cost[32], 1.5);
+  check_under("and of two keys by turns", turns / cost[32], 1.5);
+}
+
 int main ()
 {
   remove(HEX_PATH);
@@ -289,6 +381,11 @@ int main ()
   check("and the live rows are still all there", final.rows, (long)LIVE);
   check("carrying every committed update", final.sum, expected_sum);
   commit_transaction(MEM);
+
+  // ---- 6. no place an index may stand at makes a mass delete dearer --------
+  std::streambuf* own = d.rdbuf(); countbuf counting(own); static_cast<std::ios&>(d).rdbuf(&counting);
+  mass_deletes();
+  static_cast<std::ios&>(d).rdbuf(own);
 
   printf("\nageing is bounded: %s (%d failures)\n",
          failures == 0 ? "all green" : "RED", failures);

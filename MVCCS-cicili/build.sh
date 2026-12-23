@@ -241,3 +241,14 @@ STORE_MAP=1 LD_LIBRARY_PATH="$LIBDIR" "$HERE/vacuum_check"
 STORE_MAP=1 MVCCS_LOG_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/vacuum_check"
 LD_LIBRARY_PATH="$LIBDIR" "$HERE/vacuum_check"
 STORE_MAP=1 LD_LIBRARY_PATH="$LIBDIR" "$HERE/vacuum_check" kill
+
+# A WRITER KILLED AT EVERY WRITE IT MAKES, and what the next process finds
+# (mvccs-lib.cicili: dump_control, record_begin, "A WRITER CUT IN THE MIDDLE
+# OF A TREE"): the table as it was or as it is, every index holding its rows.
+# The trees again where the plain index is one too. -rdynamic, so that a
+# wrong cut names the functions the writer stood in.
+"$CXX" -O3 -std=c++17 -rdynamic "$HERE/kill-check.cpp" -o "$HERE/kill_check" \
+  -I"$HERE" -I"$INCDIR" \
+  -L"$LIBDIR" -lMVCCS -lCore -lStreamIO -lpthread -Wl,-rpath,"$LIBDIR"
+LD_LIBRARY_PATH="$LIBDIR" "$HERE/kill_check"
+MVCCS_LOG_INDEX=0 LD_LIBRARY_PATH="$LIBDIR" "$HERE/kill_check" delete mixed rollback page twice-delete

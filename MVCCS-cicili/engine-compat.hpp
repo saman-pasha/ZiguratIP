@@ -328,6 +328,23 @@ Zigurat::binarystream * globals_client_stream ();
 Zigurat::textstream * globals_echo_stream ();
 Memory * globals_memory ();
 
+// what the engine rebuilds a table's indexes by: their names, and one row's
+// keys (truncate_table, rebuild_indexes)
+template <typename T> void engine_name_indexes (void*) { T::truncate_indexes(); }
+template <typename T> void engine_remap_row (void* mm, Pointer* p) {
+  T row;
+  row.pointer = *p;
+  ::read_row((Memory*)mm, &row);
+  row.map(nullptr);
+}
+
+// a compiled table says so to the engine for as long as its object is
+// loaded, and a server mends a store a killed writer left (tables_mend)
+template <typename T> void engine_register_table () {
+  ::table_register(T::hash_key, &engine_name_indexes<T>, &engine_remap_row<T>);
+}
+template <typename T> void engine_unregister_table () { ::table_unregister(T::hash_key); }
+
 struct EngineMemoryHandle {
   Memory* m;
 
@@ -342,14 +359,7 @@ struct EngineMemoryHandle {
   // T::truncate_indexes names the table's indexes to the engine, which
   // rebuilds them in the hold it frees the dead rows in
   template <typename T> size_t truncate () {
-    return ::truncate_table(m, T::hash_key,
-                            [] (void*) { T::truncate_indexes(); },
-                            [] (void* mm, Pointer* p) {
-                              T row;
-                              row.pointer = *p;
-                              ::read_row((Memory*)mm, &row);
-                              row.map(nullptr);
-                            });
+    return ::truncate_table(m, T::hash_key, &engine_name_indexes<T>, &engine_remap_row<T>);
   }
 
   void begin_transaction ()    { ::begin_transaction(m); }

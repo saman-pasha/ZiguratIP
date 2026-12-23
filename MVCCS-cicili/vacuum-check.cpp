@@ -909,10 +909,15 @@ static void crowd () {
         usleep(4000);
       }
     });
-  sleep(getenv("VACUUM_CHECK_SECONDS") ? atoi(getenv("VACUUM_CHECK_SECONDS")) : 3); stop = true; for (auto& t : ts) t.join();
+  // three seconds of it, and more where the box is busy with something else,
+  // until everybody has got on: what is asked is that they do, not how fast
+  auto got_on = [&] { return reads > 100 && writes > 100 && snaps > 3 && vacuums > 10; };
+  sleep(getenv("VACUUM_CHECK_SECONDS") ? atoi(getenv("VACUUM_CHECK_SECONDS")) : 3);
+  for (int more = 0; more < 60 && !got_on(); more++) sleep(1);
+  stop = true; for (auto& t : ts) t.join();
   printf("     %ld lookups, %ld writes, %ld snapshots, %ld vacuums\n", reads.load(), writes.load(), snaps.load(), vacuums.load());
   check("12. nobody missed a row, or met one twice", bad.load(), 0);
-  check("12. and everybody got on", reads > 100 && writes > 100 && snaps > 3 && vacuums > 10 ? 1 : 0, 1);
+  check("12. and everybody got on", got_on() ? 1 : 0, 1);
   std::multiset<int64_t> want; for (int64_t i = 0; i < 100; i++) want.insert(i);
   for (int w = 0; w < 2; w++) for (auto& e : kept[w]) want.insert(e.first);
   for (int round = 0; round < 2; round++) {

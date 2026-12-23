@@ -320,8 +320,10 @@ the order they were made, and `flush()` alone gives no such promise.
 
 **What is still missing** is a log, and with it recovery from a torn write
 rather than from a reordered one: no replay, no checkpoint, no fsck. A `kill -9`
-between the two `fsync` calls of one commit is survivable now; a half-written
-*page* is still not.
+between the two `fsync` calls of one commit is survivable now, and since 1.0.6
+one between any two writes (`MVCCS-cicili/README.md`, "A writer killed in the
+middle of a write"); a page half written by a machine that stopped is still
+not.
 
 Also missing: `_offline_update` writes in place with no size check, which is
 safe only because everything that uses it writes a record of unchanged size.

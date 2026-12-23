@@ -881,11 +881,13 @@ crosses zero exactly at the two commits that were blamed, in the order their
 failure rates ran. Neither put a defect in; both made the flush fast enough
 for the same number of clock calls to outrun the microseconds available.
 
-`clock_settle` is the answer: **a commit does not return until real time has
-reached the stamp it wrote**, waited out after the rows are durable and the
-streams guard is back, so a committer waiting holds nothing. An ordinary
-commit leads by microseconds and spins them out; a flush that outran the
-clock sleeps the difference in one call. `mvccs_test` pins the invariant
+`clock_settle` is the answer: **a commit writes no stamp that real time has not
+reached**. Since 1.0.6 it waits before it takes its stamp, with the streams
+guard given back; through 1.0.5 it waited after its rows were written, so a
+process killed there left the very commit this section is about ("A writer
+killed in the middle of a write"). An ordinary commit leads by microseconds and
+spins them out; a flush that outran the clock sleeps the difference in one
+call. `mvccs_test` pins the invariant
 without needing two processes or a fast machine: it burns the clock
 milliseconds ahead on purpose, commits, and requires `clock_ahead()` to be
 back at or below zero with the row it stamped readable behind it.
@@ -1999,30 +2001,126 @@ Not fixed, and none of them needs a `TRUNCATE`:
 * **A range read through a tree index beside a writer that splits the node it
   stands in** ends early: `doc/concurrency.md`, "What is still true and worth
   knowing".
-* **What a kill in a write leaves.** A process killed (`SIGKILL`) in the middle
-  of a write can leave an index off its table: 25 stores of 1 500 on 1.0.4 and
-  26 of 1 500 here. There are two ways to it. A control's hexmap bytes and its
-  stamps are written one after another (`dump_control`), so a kill between them
-  leaves a dead row with no time of death, which `alive_at` reads as alive: the
-  index holds 601 rows of 600. And a key put in a tree is several records
-  written in place: cut in the middle, the index is short, 598 rows of 600, and
-  once 500. The first goes when the three bytes are one write and a death with
-  no stamp is a death (none in 900 kills, tried in a copy); the second would
-  want the tree's writes to be redone at the open. Kills in a `TRUNCATE` broke
-  none of 2 500, and a `TRUNCATE` of the table, which builds its indexes from its
-  rows, put right each of the 21 it was tried on.
-* **A commit killed before it returned is unseen for a moment.** A burst of
-  stamps runs a few milliseconds ahead of the wall clock, so a commit waits for
-  the clock before it returns (`clock_settle`). A process killed there does not,
-  and the next one reads the store as it was before that commit until the clock
-  has caught up. A reader is told nothing false: nobody had been told of the
-  commit. A writer that starts in that moment supersedes rows that are already
-  dead and leaves both new versions alive: 7 of 1 720 rounds of a cocolog
-  consult killed about its commit and followed at once by another, on 1.0.4 and
-  here alike. Waiting before the commit takes its stamp, and not after its rows
-  are written, would end it: a killed writer's commit was unseen by the next
-  process 30 times in 150, and in a copy that waits first none in 600. The wait
-  is then paid while the transaction still holds its rows.
+
+What a kill in the middle of a write leaves was here too, and is mended since:
+below.
+
+## A writer killed in the middle of a write (1.0.6)
+
+`kill -9`, the kernel's own kill when memory is gone: a process may end between
+any two of its writes. In a mapped store every write made before it is in the
+files and none after. What the next process then opened was wrong now and then
+-- 25 stores of 1 500 killed at random moments on 1.0.4 and 26 of 1 500 on 1.0.5,
+an index off its table by a row or by a hundred -- and no vacuum was to blame.
+
+Random moments hit such a write once in a hundred kills and do not say which it
+was. `kill-check.cpp` puts a buffer of its own in front of the engine's two
+files, which counts the writes and ends the process at the N-th, and runs one
+transaction so for every N it has. The next process must find the table as it
+was before the transaction or as it is after, and every index holding exactly
+its rows, still after another writer and a vacuum:
+
+| one transaction | writes, 1.0.5 | of them wrong | writes, 1.0.6 | wrong |
+|---|---|---|---|---|
+| 4 rows deleted | 304 | 112 | 105 | 0 |
+| 6 inserted | 2 115 | 502 | 1 016 | 0 |
+| 4 updated | 1 240 | 172 | 587 | 0 |
+| some of each | 1 623 | 218 | 762 | 0 |
+| some of each, rolled back | 1 259 | 100 | 591 | 0 |
+| 2 inserted, a page made for them | 561 | 37 | 280 | 0 |
+| a store's first `TRUNCATE` | 6 421 | 1 | 3 366 | 0 |
+
+It is 0 as well with half of the last write made, with every index a tree
+(`MVCCS_LOG_INDEX=0`), and with the process that opens the store killed at any
+write of its own, and then opened by a third.
+
+Seven things changed, and `mvccs-lib.cicili` has each at its place:
+
+* **A control settles in the order the open can mend** (`dump_control`). The open
+  asks one thing of a record: whether its first hexmap byte still carries a lock,
+  which makes it some transaction's unfinished work. The three bytes went first,
+  the lock before the state, and the six fields after them, nine writes in all. A
+  cut after the first left a row as it was before a transaction whose other rows
+  were there. Now its birth and its death are written, then the state it settles
+  to, and the lock goes last.
+* **A new record's control is written after everything behind it**
+  (`record_begin`): payload, fields, the marks of its data chunks, and then the
+  three bytes in one write. Cut before that one its chunks are nobody's, and the
+  open frees them. It stood first, over chunks still marked free, and the open's
+  walk took the rest of the page for the record and left it as it was, staged
+  rows and all.
+* **A page is written before its slice of the hexmap** (`allocate_page`). At the
+  first page made after a sync a cut between the two left a hexmap longer than its
+  data file, which is what a store cut short looks like; cocolog refused to open
+  it.
+* **What is free side by side is one span at the open** (`open_span_free`). 1.0.5
+  frees the data chunks no record owns, and listed them as a span beside the
+  free one next to them. A record freed there later was joined to both and
+  listed as one, while the second stayed in the list, to be handed out again
+  under whatever had it by then.
+* **A death with no time is a death** (`alive_at`). It was read as alive.
+* **A commit waits for the clock before it takes its stamp**, and not after its
+  rows are written (`commit_transaction`), so nothing in the files carries a time
+  that has not come. A commit killed in that wait was one the next process did not
+  see for some milliseconds: a reader was told nothing false, but a writer that
+  began in that moment superseded rows that were already dead and left both new
+  versions alive. 30 killed writers of 150 left such a commit, and none of 600
+  since. The stamps of index nodes and keys, which nobody judges by their time,
+  no longer come from the version clock at all, so there is less to wait for.
+* **An index cut in the middle is built again** ("A WRITER CUT IN THE MIDDLE OF A
+  TREE"). A key put in a tree is several records written in place, and no order of
+  the writes makes them one. So nothing is paid for it while the store is written.
+  A tree is only written while the rows it is for stand staged, before their
+  transaction records its intention, so a staged row with no intention behind it
+  tells the open that a writer was cut and in which table. The tables' owner
+  builds the indexes of those from their rows, as a `TRUNCATE` does. It is said on
+  the disk too, in the cut transaction's record, until that is done: an open
+  killed first leaves the next one the same news.
+
+**What a consumer owes the last one.** `memory_open` knows no table. One that knows
+its tables asks `memory_cut(m)` once it has attached the last of their indexes (an
+index joins its table's list as it is attached, and is passed by before), calls
+`<TABLE>_mend(m)` (`deftable`) or `rebuild_indexes` where `table_cut(m, key)` says
+so, and then `memory_mended(m)`; cocolog's embedded store does. The compiled
+objects say they are there as they are loaded (`engine_register_table`), and the
+server calls `tables_mend(m)`, which does all of it. A consumer that does none of
+it reads what a cut tree says, as before, and every later open goes on saying it.
+
+**What it does not cover.** A machine that stops, and not only a process: its files
+keep whatever pages the kernel had written, in any order, between two syncs. A
+commit that returned is safe there (three syncs, data before hexmap); one that
+was cut may leave a tree in pieces with no staged row to tell of it. `TRUNCATE`
+puts such a table right.
+
+### A delete of many rows that now and then took a hundred times as long
+
+Found while the new order's cost was measured, in 1.0.5 and long before it:
+one or two processes in a hundred spent 15 seconds of CPU on a delete of 20 003
+rows that takes 0.2 s in every other. The rows of one key are deleted in
+the order its entries are chained, and each delete goes on from where the last
+one ended, a place the engine kept in a table of its own under six bits of the
+index's address (`tl_unmap_marks`). The lower trees of a composite index are
+structs on the stack, which stands somewhere else in every process, so now and
+then such a tree shared its place with a sequence's index, lost it at every
+fourth row, and the next delete walked the whole chain again.
+
+Each tree has a place of its own now, given out in the order a thread comes to
+them. A tree is told by its root as well as its address, because the lower trees
+of one composite index stand at the same address by turns: rows of two keys
+deleted alternately each sent the next one down the other's chain, 29 070 reads
+a row where 15 do. `ageing-test.cpp` counts the reads, with the sequence's index
+at each of the 64 places and with two keys by turns.
+
+### What holds it
+
+`kill-check.cpp` holds the kills, in about a minute; `kill_check cut KIND` says of
+each wrong cut where the writer stood. Twelve of the rules were taken out one at
+a time, and the test is red without nine of them. Two more cover a moment another
+rule covers too (the birth and death written before the state, and a death with
+no time; a control written last, and a control with nothing behind it freed at
+the open), and it is red without both of either pair. One it does not hold: a
+staged row's payload before its control, which a rollback never reads. It is the
+same function as an index node's, where it matters, and costs nothing.
 
 ## Build and run
 

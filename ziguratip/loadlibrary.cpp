@@ -2,7 +2,11 @@
 #include "librarypool.hpp"
 #include "configuration.hpp"
 #include "utility.hpp"
+#include "engine.hpp"
 #include "shared.cpp"
+#if !defined(_WIN32) && !defined(_WIN64)
+#include <dirent.h>
+#endif
 
 
 using namespace Zigurat;
@@ -11,6 +15,34 @@ std::string            library_path;
 LibraryPool::CacheMode library_cache_mode;
 LibraryPool            library_pool;
 
+
+// A STORE WHOSE LAST SERVER WAS KILLED IN THE MIDDLE OF A WRITE may have an
+// index cut in the middle too (mvccs-lib.cicili, "A WRITER CUT IN THE MIDDLE
+// OF A TREE"). The open says so and knows no table; the compiled objects are
+// the tables, and each said it was here as it was loaded. So the indexes of
+// those that were being written are rebuilt here, before anybody can ask.
+//
+// GLOBAL has every object loaded by now. The other two modes load one when it
+// is wanted, which is too late, so all are loaded for this, and stay loaded:
+// the engine knows an index by its address in its object.
+static void mend_store()
+{
+  if (!memory_cut(globals_memory())) return;
+#if !defined(_WIN32) && !defined(_WIN64)
+  if (library_cache_mode != LibraryPool::GLOBAL) {
+    if (DIR* dir = opendir(library_path.c_str())) {
+      while (struct dirent* e = readdir(dir)) {
+        const std::string name = e->d_name;
+        if (name.size() > 6 && name.compare(0, 3, "lib") == 0 && name.compare(name.size() - 3, 3, ".so") == 0)
+          LibraryLoader::handle(library_path + "/" + name);
+      }
+      closedir(dir);
+    }
+  }
+#endif
+  const int64_t tables = tables_mend(globals_memory());
+  std::cout << "Indexes rebuilt: " << tables << " table(s), whose writer was killed" << std::endl;
+}
 
 void load_library(const Configuration &config)
 {
@@ -35,4 +67,5 @@ void load_library(const Configuration &config)
 
   library_pool.set_cache_mode(library_cache_mode);
   library_pool.load_path(library_path);
+  mend_store();
 }

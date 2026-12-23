@@ -16,3 +16,4 @@ bench/table_bench
 log_check
 tail_check
 vacuum_check
+kill_check

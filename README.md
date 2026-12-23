@@ -1037,6 +1037,22 @@ suite passes. Some things are known to be incomplete:
   1.0.4): an embedder may catch std::bad_alloc at a call, a commit and a
   rollback, and roll back. A page's entry refused after the page is in the
   files leaves a page no list names until the next open.
+- **A process killed between any two of its writes (`kill -9`, no memory left)
+  leaves a store the next one mends as it opens it (1.0.6).** What a transaction
+  had half made is finished or taken back, and an index that writer had in hand
+  is built again from its table's rows; the server says so as it starts
+  (`Indexes rebuilt: 2 table(s), whose writer was killed`). Through 1.0.5 one
+  kill in sixty of a process that did nothing but write left an index off its
+  table until a `TRUNCATE`. A machine that stops is another matter: a commit
+  that returned is on the disk, but an index may be left in pieces with nothing
+  to say so, and `TRUNCATE` puts it right (MVCCS-cicili/README.md, 1.0.6).
+- **`LIBRARY/CACHE_MODE: NONE` ends the server at the first insert that another
+  call follows.** It unloads an object after every call, and a transaction's
+  index entries wait for its commit under the address their index has in that
+  object (`idx_pending_apply`); so does a log index's list of runs. As old as
+  either, and seen on 1.0.4 too. `GLOBAL`, the default, and `LOCAL` keep their
+  objects.
+
 ## Licence
 
 [GNU General Public License v3](LICENSE). You may use, study, share and modify
