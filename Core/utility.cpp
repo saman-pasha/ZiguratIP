@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/random.h>
 #include "utility.hpp"
 #include "zexception.hpp"
 #include <iostream>
@@ -379,29 +380,29 @@ namespace Zigurat
     if (length == 0) return;
     if (out == nullptr) throw ZiguratException(1, "random_bytes called with no destination");
 
-    // Held open for the life of the thread. Opening per call is a syscall pair
-    // on a path that RSA key generation walks thousands of times, and it is one
-    // more thing that can fail halfway through generating a key. And closed with
-    // it: through 1.2.0 each thread that ended left one open
-    struct source {
-      int fd = -1;
-      ~source() { if (this->fd >= 0) ::close(this->fd); this->fd = -1; }
-    };
-    static thread_local source random;
-    int& fd = random.fd;
-    if (fd < 0) {
-      do { fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC); }
-      while (fd < 0 && errno == EINTR);
-      if (fd < 0) throw ZiguratException(1, "cannot open /dev/urandom");
+    // THE KERNEL IS ASKED, 256 bytes at a time, and no file is held open for it (1.2.2).
+    // Through 1.2.0 each thread opened /dev/urandom and one that ended left it open; 1.2.1
+    // closed it with the thread, for which the C library notes the closing in memory of
+    // its own, and ends the process where there is none. The file is for a kernel, or a
+    // sandbox, without the call.
+    while (length > 0) {
+      const size_t n = length < 256 ? length : 256;
+      if (::getentropy(out, n) != 0) break;
+      out += n; length -= n;
     }
-
-    size_t taken = 0;
-    while (taken < length) {
-      ssize_t n = ::read(fd, out + taken, length - taken);
-      if (n > 0) { taken += (size_t)n; continue; }
+    if (length == 0) return;
+    int fd;
+    do { fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) throw ZiguratException(1, "cannot open /dev/urandom");
+    while (length > 0) {
+      const ssize_t n = ::read(fd, out, length);
+      if (n > 0) { out += n; length -= (size_t)n; continue; }
       if (n < 0 && errno == EINTR) continue;
+      ::close(fd);
       throw ZiguratException(1, "short read from /dev/urandom");
     }
+    ::close(fd);
   }
 
   uint64_t Utility::random_uint64()

@@ -1051,6 +1051,9 @@ suite passes. Some things are known to be incomplete:
   (`Indexes rebuilt: 2 table(s), whose writer was killed`). Through 1.0.5 one
   kill in sixty of a process that did nothing but write left an index off its
   table until a `TRUNCATE` (MVCCS-cicili/README.md, 1.0.6).
+- **Random bytes come from the kernel's own call (1.2.2).** 1.2.1 closed a thread's
+  `/dev/urandom` as the thread ended, for which the C library wants 32 bytes at the first
+  use, and a process that had none left was ended by it. No file is held open now.
 - **What a review of 1.1.0 and 1.2.0 found (1.2.1).** Take it over either.
   - *The journal.* Linux drops what a refused sync was to write and says yes to the next
     one. So a store whose disk refused a sync and then took one could lose the commits
