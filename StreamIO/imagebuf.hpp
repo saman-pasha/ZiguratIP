@@ -26,6 +26,7 @@ namespace Zigurat
     bool make_room(std::streamsize length) override;
     bool keeps_order() const override { return true; }
     void keep() override;
+    void stamp(std::streamoff at) override;
 
   protected:
     pos_type seekoff(off_type, std::ios_base::seekdir,

@@ -42,6 +42,11 @@ namespace Zigurat
     if (this->_image && this->_writable && this->_image->journal() != nullptr) this->_image->journal()->keep();
   }
 
+  void imagebuf::stamp(std::streamoff at)
+  {
+    if (this->_image && this->_writable && this->_image->journal() != nullptr) this->_image->journal()->stamp(at);
+  }
+
   imagebuf::pos_type imagebuf::seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode)
   {
     if (!this->_image) return pos_type(off_type(-1));

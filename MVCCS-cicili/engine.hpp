@@ -99,6 +99,15 @@ void begin_transaction (Memory * m);
 void commit_transaction (Memory * m);
 void rollback_transaction (Memory * m);
 void engine_set_isolation (IsolationLevel level);
+// A TRANSACTION INSIDE A TRANSACTION (1.2.1): this thread's set aside, and another
+// begun; what that one has not committed is rolled back at the end, which is handed
+// what the first answered, and the thread's own goes on. engine-compat.hpp has it as
+// an object, whose scope is the transaction
+void * engine_apart (Memory * m);
+void engine_apart_end (Memory * m, void * was);
+// the thread is about to end: its transaction rolled back, and what the engine keeps
+// for it let go
+void engine_thread_end (Memory * m);
 
 // rows. hash_key is the table's 20-byte key, computed by the caller --
 // the Parsi compiler emits the same SHA-1-derived key the C++ engine

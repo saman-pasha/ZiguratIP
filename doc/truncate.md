@@ -31,26 +31,9 @@ TRUNCATE demo::sales;
 It names a table and nothing else. There is no `WHERE`: it does not choose
 between rows, it removes what `DELETE` already removed.
 
-## It cannot truncate a table that holds a NULL
-
-`TRUNCATE` reads whole rows to unlink their index entries, and **a NULL column
-cannot be read back at all** — the engine refuses the row with `NULL value`. So a
-table with a nullable column that anything ever left NULL can never be reclaimed,
-and the call fails outright rather than skipping the row.
-
-One shape of NULL is exempt: a **link address in an index value chain** that
-never finished landing — a stage cut off mid-write, settled later as debris.
-Nothing lies beyond a link that never landed, so the walk treats it as the end
-of the chain rather than refusing the pass; one torn link used to make every
-truncate of that table fail forever, with a fresh store the only cure.
-
-Two things make this easy to walk into. An **empty String is stored as NULL**, so
-writing `""` into a nullable column is enough. And nothing else notices: an
-ordinary `SELECT` naming other columns reads fine, so a table can look healthy
-for as long as nobody truncates it.
-
-Until reading a NULL column works, a table meant to be reclaimable needs every
-column `NOT NULL`, and its writers need to send something rather than nothing.
+A NULL is no obstacle to it, and an empty String is not one: a row that holds either is
+truncated as any other. (A NULL in an indexed column is refused where the row is written,
+`NULL value`, so none is met here.)
 
 ## What it reclaims
 
@@ -99,8 +82,11 @@ for two sessions that updated one row at once; 0 deleted. ...
 ```
 
 It is sure of what it says: the two versions name the one they were both made from, which
-no `TRUNCATE` takes away while two of them live. A store truncated by a release before this
-one may have lost that proof, and its twins are two rows like any others then.
+no `TRUNCATE` takes away while two of them live. A store truncated by a release before 1.2.0
+may have lost that proof, and its twins are two rows like any others then. And one that
+1.2.0 has truncated without the word below may have lost which of the two was committed
+last where an `UPDATE` had since written both: 1.2.1 writes it down before it takes the
+versions between away, and 1.2.0 did not.
 
 **To make them one**, the version committed last being kept -- what the row would be had the
 second client waited -- a transaction asks its `TRUNCATE`s for it:
@@ -124,8 +110,8 @@ END
 
 What goes is deleted in that transaction, as a `DELETE` deletes it: a rollback brings it
 back, and the next `TRUNCATE` frees it. Look at the rows first; whatever the other client's
-update did to its version goes with it. A row that another transaction has in hand is left
-for the next time. Rows that share a `UNIQUE` key are only counted, `N row(s) have a UNIQUE
+update did to its version goes with it. A row of which another transaction has a version in
+hand is left for the next time, and the line says how many were. Rows that share a `UNIQUE` key are only counted, `N row(s) have a UNIQUE
 key another row has too (SALES_NAME)`: change or delete one of each.
 
 ## Beside other sessions

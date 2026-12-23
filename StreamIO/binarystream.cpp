@@ -20,6 +20,14 @@ namespace Zigurat
   {
   }
 
+  void binarystream::stamp(std::streamoff)
+  {
+  }
+
+  void binarystream::beside(binarystream&)
+  {
+  }
+
   bool binarystream::make_room(std::streamsize)
   {
     return true;

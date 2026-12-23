@@ -166,6 +166,15 @@ namespace Zigurat
     // a store that promised nothing is let go without a sync
     virtual void keep();
 
+    // the 16 bytes at AT of this file are of the last commit there was, and of no
+    // earlier one: what a journal knows its store's files by (1.2.1)
+    virtual void stamp(std::streamoff at);
+
+    // THIS AND OTHER ARE ONE STORE'S: where a write to either is refused for good,
+    // neither is written any more, so that the two are left as a process that was
+    // killed at that write leaves them (1.2.1)
+    virtual void beside(binarystream& other);
+
     template <typename F> static int64_t pack_size(const F&);
     template <typename F, typename... Rs> static int64_t pack_size(const F&, const Rs&...);
 

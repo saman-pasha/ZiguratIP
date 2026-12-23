@@ -883,7 +883,8 @@ failure rates ran. Neither put a defect in; both made the flush fast enough
 for the same number of clock calls to outrun the microseconds available.
 
 `clock_settle` is the answer: **a commit writes no stamp that real time has not
-reached**. Since 1.0.6 it waits before it takes its stamp, with the streams
+reached** (unless the store is more than a second ahead of the machine's clock, 1.2.1,
+below). Since 1.0.6 it waits before it takes its stamp, with the streams
 guard given back; through 1.0.5 it waited after its rows were written, so a
 process killed there left the very commit this section is about ("A writer
 killed in the middle of a write"). An ordinary commit leads by microseconds and
@@ -2053,7 +2054,7 @@ Seven things changed, and `mvccs-lib.cicili` has each at its place:
 * **A death with no time is a death** (`alive_at`). It was read as alive.
 * **A commit waits for the clock before it takes its stamp**, and not after its
   rows are written (`commit_transaction`), so nothing in the files carries a time
-  that has not come. A commit killed in that wait was one the next process did not
+  that has not come (but where the machine's clock was set back: 1.2.1). A commit killed in that wait was one the next process did not
   see for some milliseconds: a reader was told nothing false, but a writer that
   began in that moment superseded rows that were already dead and left both new
   versions alive. 30 killed writers of 150 left such a commit, and none of 600
@@ -2343,9 +2344,10 @@ a moment ago, and the mark.
   the client was told it was kept. What the disk took of it is cut off the journal at
   once, so that neither a kill nor a close brings it back. A machine that stops before the
   next commit may still have it: the disk said that it did not, and it did.
-* **A number that was drawn is not drawn again** by the server after it, killed or not,
-  though its transaction wrote no row or was rolled back: the commit or the rollback puts
-  it in the journal (`seq_write`, `drawn_sync`). It was in the kernel's hands before.
+* **A number that was drawn is not drawn again** by the server after it, once the
+  transaction that drew it has ended, though it wrote no row or was rolled back: the commit
+  or the rollback puts it in the journal (`seq_write`, `drawn_sync`). A server killed before
+  that takes the number with it. (Through 1.0.12 the kernel had it at once.)
 * **The byte-order mark says `JOURNAL`** from before the first group until the journal is
   empty, each on the disk before what follows. A release before this one refuses the store
   while it says so ("neither this machine's nor its reverse"), where it would have opened
@@ -2355,8 +2357,9 @@ a moment ago, and the mark.
 * **And it tells whose a journal is.** Files whose mark is the machine's beside a journal
   that holds commits are not that journal's -- a backup's, put back over them -- and files
   whose mark says `JOURNAL` without one have lost the last commits. Each is refused, and so
-  is a store one of whose files is gone; the message says what to do. The three files and
-  the mark are one store: copy `data/` whole, with the server stopped.
+  is a store one of whose files is gone; the message says what to do. (A backup of a store
+  that was killed has the mark too: 1.2.1 tells it by a sum.) The three files, the mark and
+  `pagesize` are one store: copy `data/` whole, with the server stopped.
 * **A journal the disk cannot read is not one that ends there**: the open is refused with
   the disk's error, nothing of it written into the files.
 * **A second server on one home is refused**, by name: the journal is locked.
@@ -2428,8 +2431,9 @@ them (`engine_settle_forks`).
 * **Nothing is ended but on a word**, said by the transaction for its own `TRUNCATE`s and
   gone with it. Then the version committed last is kept, which is what the row would be had
   the second session waited, and the others are deleted as that transaction's `DELETE`
-  would: a rollback brings them back, a standby is shipped them. A fork of which another
-  transaction has a version in hand is left for the next time.
+  would: a rollback brings them back. (Nobody but the engine sees them go: a consumer that
+  ships what it writes to another store ships none of it.) A fork of which another transaction has a version in hand is left for
+  the next time.
 * **Rows that share a `UNIQUE` key are only counted**, and by which index. Most are two
   rows and not one: both sessions meant theirs.
 
@@ -2442,6 +2446,143 @@ over sound tables, updated and truncated by four sessions, it finds none. On a s
 eight clients of 1.0.8 that added 1 to six rows 320 times left 916 428 live versions of
 them, since an update of a doubled row doubles both. This server's `TRUNCATE` says so, and
 asked, leaves the six.
+
+## What a review of the two found (1.2.1)
+
+1.1.0 and 1.2.0 were read again by somebody who had not written them, with the question what
+a disk, a clock, a second session or a caller could do that their checks do not make up. Each
+of these was made to happen by the check that holds it now, before it was cured.
+
+**A sync that is refused is not asked again as it stands.** Linux marks the pages of a
+refused `fsync` clean: they are in the kernel's memory and not on the disk, and the next
+sync of the file says yes. The journal believed that yes three times.
+
+* *The files.* A checkpoint whose sync of `data` was refused tried again at the next one,
+  was told yes and began the journal over: the only copy of those commits. A file whose sync
+  was refused is written over itself, whole, before it is asked again (`settle`).
+* *The header.* The first group of an epoch went out with the epoch's header, and a refusal
+  cut the group off and took the header for there. Every commit until the next checkpoint
+  stood in a journal whose header no disk had (`_headed`).
+* *The open.* A process killed after its sync was refused leaves a group that the kernel has
+  and the disk has not. The next open found it whole, poured it into the files and went on;
+  and if the machine stopped then, the files had half of a commit that nobody was told of.
+  An open that finds a journal syncs it, drops what the kernel has of it
+  (`POSIX_FADV_DONTNEED`) and reads the disk (`of_the_disk`).
+
+**Whose files they are is asked of the files.** The mark `JOURNAL` is in a backup too, where
+it was made of a server that had been killed or was running. Such files put back beside the
+later journal took its groups, which are lines of 64 bytes and not rows: a store in pieces,
+opened without a word. The journal's header has the sum of the page map, the two lengths and
+the time of the last commit as its epoch found them, and the open compares. The time is there
+because the map comes round: it says where rows are and whether they live, and not what is in
+them, and a server that does the same work between restarts has the same map again. The
+engine keeps that time at one place in `data` and leaves no other standing (`clock_moved`),
+and tells its stream where (`binarystream::stamp`).
+
+A checkpoint changes both files while the epoch is still the old one, so it says so first, in
+an empty group behind the last (the header itself is not rewritten: a stop in the middle of
+its sector would have lost every group). An open does the same before it pours, and **writes
+no line where it could not say so**: on a full disk the pour began, was refused at the first
+line that lengthened a file, and the next open met files of no moment it knew, for good. The
+block for that group is taken with the group before it (`take_ahead`), so a disk that has
+filled up since does not stand in its way.
+
+And what goes together is refused where a part is gone: one of `hexmap` and `data` missing
+while the other has bytes, with a journal or without; and the journal missing where the mark
+says that it has commits, though none could be made there (a read-only directory).
+
+**The clock is the store's.** Rows are judged by their stamps against others', and a process
+began from the machine's clock whatever the store said. Set back five minutes, it hid all
+that had been committed in those minutes from every reader, an `UPDATE` met no row, and a
+`TRUNCATE` gave the places of versions somebody still named to rows older than they
+(`fork_child` rests on stamps that do not go back). Set back under a running process, each
+commit slept until the clock came by again. The time of the last commit stays in the store
+now -- in the record of its intention, which was cleared with the rest and is of nobody's
+transaction once it is carried out (`transaction_spent`) -- and an open goes on from there
+(`clock_raise`). A commit waits a second at most (`clock_settle`). An earlier release finds
+a record that licenses no row, as it found those of killed writers. *Nobody's* is 0, and a
+settled row says 0 too: such a record licenses nothing here either (`memory_initialize`), or
+a row that was taken back, whose lock a stop had left on the disk, was committed by it. And a
+TRUNCATE that finds a row later than the store says it is says so itself before a place is
+free (`clock_keep`): nothing may be committed after it.
+
+*What the engine keeps for itself* had the machine's time as well: an index's row in the
+catalogue, a sequence's. With the clock set back since, the row was not born yet, and the
+store made a second one beside it with a tree of its own; the open after the hour had passed
+took the first again, whose tree was empty. They are looked up by nobody's clock now
+(`kept_walk`) and are born at 0; and a store that has an index twice takes one of them out
+and says that the index is new, so that whoever attaches it builds it from the rows.
+
+**Rows doubled by 1.0.8, settled.** *Which was committed last* was read off the roads of the
+versions between, where one `UPDATE` had met both since; and a `TRUNCATE` that settles
+nothing took those away. It writes the answer down first, in the version where the roads
+meet, which stays (`forks_keep`): all of a fork's roads go or none. *A long chain* under a
+composite key was counted once for every version of it, 30 000 versions in 21 minutes under
+the guard: 0.06 s now, and 0.31 to settle them. *The turn* a `SERIALIZABLE` transaction waits
+for is taken before the guard and not in the middle of the walk. A row that the settling
+transaction itself had only read was `in another's hands`.
+
+**A transaction inside a transaction** is `engine_apart` and not a thread: `TRANSACTION
+BEGIN ... END` of a compiled object sets the thread's own aside, with everything of it that
+is the thread's, and the body has another. It was a thread the object made, which had no
+connection, no page and no caller: doc/transaction.md. A row that waits in its own caller's
+hands is refused at once, since the caller waits for it (`transaction_calls`); its turn at
+`SERIALIZABLE` is the caller's (`turn_is_callers`). `engine_thread_end` is what a thread that
+used the store calls as it ends, and a program may nest as the compiler does
+(`EngineApart`, engine-compat.hpp). A number that the body or its caller drew, and that the
+disk would not take as the body ended, is the caller's to put there or to be refused for.
+
+**A transaction there is no place for is not begun.** The ids of those that are open stand in
+a table of 512, where whoever meets a lock asks whether its owner lives. With a transaction
+inside another, and a session of cocolog's for each `run_isolated/2`, a thread may have
+several; and the 513th was in no table: its locks were debris to the first session that met
+one, its rows were taken back under it, and its commit said yes. There is room for 16 384, a
+begin past that throws, and a lock met costs as many places as there are transactions
+(`live_txn_top`).
+
+**And two small ones.** A number whose sync was refused as its transaction ended was still
+owed by the thread: a pooled one's next client, who had drawn none, was told that his commit
+was refused. And `/MEMORY/STORE_IO: FILE` synced a file its stream had not been able to write
+to, on a full disk, and called that a commit (`stream_flushed`).
+
+**Without a journal, a refused write is one for good.** `std::filebuf` keeps what a full disk
+refused, passes over the writes that come in between, and writes it again when there is room
+-- from where the refused write had got to, beside its place; a seek clears the stream's
+state, and the engine seeks before everything. So a commit made when there was room again
+said yes to rows that were nowhere. The stream has a buffer of its own now (`placebuf`,
+StreamIO/filestream.cpp): each piece goes to its own offset, and after one that is refused
+nothing is written any more, *to either file* (`binarystream::beside`), and no sync says yes.
+What is left is what a kill at that write leaves, which the open mends; with the page map
+written on, a rolled back row's lock was taken off it, and nothing said that a tree had been
+cut in the middle: 101 of 1 779 refused writes left an index a row short. The room for a page
+is taken before a byte of it is written (`make_room`, `take_blocks`), for a mapped file too,
+so that a full disk is met as a refused row and hardly ever as that; and a TRUNCATE whose new
+trees the disk refused names none of them.
+
+`journal-check.cpp` interposes `posix_fadvise` as well and keeps what a refused sync leaves:
+gone from the disk, there for whoever reads. Three more runs -- a disk that refuses each
+file's first sync, one that refuses and then takes, a process killed there -- are asked at
+every call. Taken out one at a time, of a third of the stops:
+
+| taken out | wrong |
+|---|---|
+| a file written again after a refused sync | 144 of 278 |
+| a header taken for there after a refused group | 39 of 348 |
+| the group kept for the next epoch after it | 3 of 1 581, all stops |
+| the open reading the disk | 54 of 375 |
+| a checkpoint saying that it begins | 4 to 72 of each hundred |
+| an open saying it, before it writes the files | 8 to 38 of each hundred |
+
+and the sum, the lengths, the last commit's time, the room taken ahead, the pour that waits
+for its word, the missing file and the missing journal turn a check of their own red. So does
+each rule about the clock, the catalogue, the table of transactions and the body's numbers
+(`fork-check.cpp`, `kept`; `journal-check.cpp`, `again`), and each of the file streams'
+(`update-check.cpp`, `full`, which refuses the data file's every write of an INSERT in turn).
+`fork-check.cpp` has the roads taken away first (`by-one`), a clock set back between two
+processes and under one (`clocks`), 30 000 versions under a composite key (`many`) and each
+level (`levels`); `update-check.cpp` a transaction inside a transaction (`inside`) and a full
+disk (`full`). 1.2.0's engine under them: 20 of 42 forks settled to the wrong version, all 40
+rows of the last five minutes hidden.
 
 ## Build and run
 

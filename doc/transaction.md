@@ -20,16 +20,39 @@ TRANSACTION ISOLATION LEVEL SNAPSHOT;
 
 ## A transaction inside a transaction
 
-`TRANSACTION BEGIN ... END` runs its body on a thread of its own, in a transaction of its
-own, and waits for it (1.1.0: it did not compile before). The body commits with
-`TRANSACTION COMMIT;`, and what it committed stands whatever becomes of the caller's
-transaction: a log line that outlives a rollback, a number handed out once. What it did not
-commit is rolled back as the body is left, by its end or by an exception, and an exception
-is thrown again where the `TRANSACTION BEGIN` stands.
+`TRANSACTION BEGIN ... END` runs its body in a transaction of its own, while the caller's
+waits. The body commits with `TRANSACTION COMMIT;`, and what it committed stands whatever
+becomes of the caller's transaction: a log line that outlives a rollback, a number handed
+out once. What it did not commit is rolled back as the body is left, by its end, a
+`RETURN`, a `BREAK` or an exception.
+
+```parsi
+TRANSACTION BEGIN
+    INSERT INTO demo::log VALUES (demo::log_sequence::NEXT(), what);
+    TRANSACTION COMMIT;
+END
+```
+
+It is part of the procedure in everything but its transaction: a `RETURN` in it is the
+procedure's, a `SELECT` whose rows go to the client sends them, an `ECHO` writes to the
+page, and what it throws is thrown there.
 
 The two are different transactions. The body does not see the caller's uncommitted rows;
-and where it wants a row that the caller has written it waits for its own caller, and gives
-up after `lock_wait_timeout_ms`.
+and where it wants a row that the caller has written, it cannot wait for one that waits for
+it, and is told so at once: `the row is in its own caller's hands`. It begins at the
+configured isolation level, whatever the caller's is, and a body at `SERIALIZABLE` whose
+caller has the turn runs in the caller's.
+
+A row that the caller has only read is another matter. A body at `REPEATABLE READ` or
+`SERIALIZABLE` is told the same of one that its caller read at either. At any other level the
+body may write it, as any session may; and a caller at `REPEATABLE READ` that writes the row
+afterwards is refused, `row changed by another transaction`. A retry runs the body again and
+is refused again: let the body write other rows than its caller goes on to.
+
+This is so since 1.2.1. In 1.1.0 and 1.2.0 the body ran on a thread of its own, which had no
+connection: a `SELECT` in it failed, an `ECHO` in it ended the server, and so did a body
+that had a `RETURN` and ended without it. **An object that has the clause wants compiling
+again**, and is what it was until then. Before 1.1.0 the clause did not compile.
 
 ## Procedures called over the binary protocol
 

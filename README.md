@@ -4,7 +4,7 @@
 
 **Zigurat Informational Platform** — an object-relational database server, a
 programming language, and a web application server, built as one system in
-C++17 with no third-party dependencies.
+C++17, over OpenSSL and nothing else.
 
 Write a table, a stored procedure and a web page in the same language, in the
 same file, against the same transaction. The server compiles what you write to
@@ -63,8 +63,10 @@ come back.
 
 ### Requirements
 
-A C++17 compiler and GNU make. Nothing else. The server also invokes a C++
-compiler at runtime to build Parsi objects, so one must stay on `PATH`.
+clang (16 or later) and GNU make; OpenSSL's headers and libraries, for TLS, the
+hashes and the reading of certificates; and `sbcl` with a [Cicili](https://github.com/saman-pasha/cicili) checkout, which
+the storage engine is written in and built by, with `python3` for one step of it. The server also invokes a C++ compiler at
+run time to build Parsi objects, so one must stay on `PATH`.
 
 `install/install-linux.sh` (Debian, Ubuntu, Fedora) and `install/install-macos.sh`
 take a fresh clone to a built `home/`, packages included; [install/README.md](install/README.md)
@@ -128,9 +130,10 @@ and **2190** (HTTP). Open <http://127.0.0.1:2190/> for the landing page.
 ./Test/run-e2e.sh
 ```
 
-Starts a server, runs the full suite against it, stops it again. 257 cases and a
-keep-alive check covering every library, the Parsi grammar, and the storage
-engine's ACID, isolation, concurrency and durability behaviour.
+Starts a server, runs the full suite against it, stops it again. 234 cases and a
+keep-alive check covering every library and the Parsi grammar. The storage engine has its
+own checks -- isolation, contention, a killed writer, a stopped machine -- which
+`sh MVCCS-cicili/build.sh` builds and runs, with no server up.
 
 ```bash
 ./Test/run-permissions-e2e.sh
@@ -209,7 +212,7 @@ run time, not only at build time.
 ./Test/run-e2e.sh
 ```
 
-Starts a server, runs all 257 cases against it, stops it again. Expect
+Starts a server, runs all 234 cases against it, stops it again. Expect
 `result: PASS`. If this fails, nothing below will work.
 
 ### 4. Compile the demo
@@ -229,9 +232,10 @@ The script starts nothing; it compiles with `parsi` and exits.
 ```
 
 It prints what it loaded, then listens on **2160** and **2190**. Leave it
-running. It writes `home/data/hexmap`, `home/data/data` and their journal,
-`home/data/journal`, on first use and keeps them between restarts: the three
-belong together, in a copy and in a backup.
+running. It writes its store into `home/data` on first use and keeps it between
+restarts. **The whole directory is the store**: `hexmap` and `data`, their `journal`,
+and the two small files that say how to read them, `byteorder.bin` and `pagesize`. A copy
+or a backup takes all of it, with the server stopped, and is put back whole.
 
 ### 6. Seed and browse
 
@@ -683,7 +687,7 @@ commits when the page returns cleanly and rolls back otherwise. Sessions are
 separate and outlive the request.
 
 `SERVER/POOL_SIZE` and `HTTP/POOL_SIZE` are therefore the number of concurrent
-transactions and concurrent requests, five each by default.
+transactions and concurrent requests: 32 and 64 as shipped.
 
 ---
 
@@ -722,8 +726,9 @@ early desynchronises the connection:
 
 Both ports can require every client to present a certificate the configured
 authority issued, and both ends prove themselves: `SERVER/TLS_MODE` and
-`HTTP/TLS_MODE`. The transport is ZiguratIP's own TLS 1.2 with RSA key
-transport — see [Status](#status) for what that is and is not worth.
+`HTTP/TLS_MODE`. The transport is OpenSSL's, TLS 1.2 and 1.3 with ECDHE and
+authenticated ciphers only, and a browser speaks it. A browser has no certificate to
+present, though: `HTTP/TLS_CLIENT_AUTH: NONE` on a port meant for one.
 
 On top of that sits an access model with **no server-side grant table**:
 
@@ -799,27 +804,28 @@ binary protocol                                 HTTP
    │                                                 │
    └──────────────────► MVCCS ◄──────────────────────┘
                    page store + B-tree indexes
-                    home/data/{hexmap,data}
+                home/data/{hexmap,data,journal}
 ```
 
 ### The storage engine
 
 `MVCCS` keeps two files: `hexmap`, a chunk allocation map, and `data`, the pages
-themselves. Rows are addressed by SHA-1 key and indexed by a templated B-tree.
+themselves; a commit is one write and one sync of a third, `journal`. Rows are addressed by SHA-1 key and indexed by a templated B-tree.
 Every row carries a control record with online and offline state, a row lock and
 timestamps, which is what gives the five isolation levels:
 
 | Level | Behaviour |
 | --- | --- |
 | `READ-UNCOMMITTED` | sees uncommitted rows |
-| `READ-COMMITTED` | waits for the writer, then reads only what committed |
-| `REPEATABLE-READ` | takes shared locks and retries on conflict |
-| `SNAPSHOT` | reads the store as of the transaction's start time |
+| `READ-COMMITTED` | reads what was committed when the statement began, and waits for nobody |
+| `REPEATABLE-READ` | marks the rows it reads, and waits for one another transaction has written or marked |
+| `SNAPSHOT` | reads the store as of the transaction's start time, and waits for nobody |
 | `SERIALIZABLE` | one transaction at a time |
 
-Rows are never physically reclaimed. A delete sets a flag and a rollback marks
-the row deleted, so the store keeps its history and can be read back at an
-earlier point in time.
+A delete sets a flag and a rollback marks the row deleted, so the store keeps its
+history until a [`TRUNCATE`](doc/truncate.md) of the table reclaims it. Nothing runs one
+for you: a table whose rows are rewritten wants one on a schedule. Which level makes a
+second writer wait, and which refuses it, is in [doc/concurrency.md](doc/concurrency.md).
 
 ---
 
@@ -985,19 +991,12 @@ own server and stop it again.
 The server runs, serves both protocols, compiles and executes Parsi, and the
 suite passes. Some things are known to be incomplete:
 
-- **TLS is TLS 1.2, verified against OpenSSL, but only with RSA key exchange.**
-  Both servers can require every client to hold a certificate the configured
-  authority issued, and the connector can present one — see
-  [doc/security.md](doc/security.md). `openssl s_client` completes a mutually
-  authenticated handshake against it and agrees the chain: `Cipher is
-  AES256-SHA256`, `Verify return code: 0 (ok)`. What is missing is everything
-  modern — no elliptic curve key exchange, no AEAD suites, no session
-  resumption, no renegotiation — and browsers dropped static RSA key exchange
-  years ago, so `HTTP/TLS_MODE: TRUE` is reachable from OpenSSL-based clients
-  but not from a browser; put a reverse proxy in front if you need one. The
-  cryptography underneath is ZiguratIP's own and has had no adversarial review,
-  and the MAC comparison is not constant time. A closed-network measure, not
-  transport security against a capable attacker.
+- **The transport is OpenSSL's; the certificate authority is ZiguratIP's own.** A
+  connection is TLS 1.2 or 1.3, ECDHE and authenticated ciphers only. Where a peer is
+  refused by its subject (`PERMISSIONS_MODE` with client certificates required) it is held
+  to 1.2, whose refusal arrives inside the handshake. The RSA, AES and DER that `ca`
+  makes keys and certificates with are this project's, and have had no adversarial
+  review ([doc/security.md](doc/security.md)).
 
 - **The CA encodes one extension, and no others.** Certificates and requests are
   OpenSSL-compatible — `openssl verify` accepts a chain issued by `ca`, and
@@ -1052,6 +1051,39 @@ suite passes. Some things are known to be incomplete:
   (`Indexes rebuilt: 2 table(s), whose writer was killed`). Through 1.0.5 one
   kill in sixty of a process that did nothing but write left an index off its
   table until a `TRUNCATE` (MVCCS-cicili/README.md, 1.0.6).
+- **What a review of 1.1.0 and 1.2.0 found (1.2.1).** Take it over either.
+  - *The journal.* Linux drops what a refused sync was to write and says yes to the next
+    one. So a store whose disk refused a sync and then took one could lose the commits
+    after it at a power cut, or keep one its client was told had been refused. What a
+    refused sync was given is written again now before the next is believed; a start reads
+    the journal from the disk and not from the kernel's memory of it; and files put back
+    from a backup are told from the journal's own by a sum and by the time of their last
+    commit, not by their mark alone. A start on a full disk writes nothing it cannot
+    finish: it is refused, and the next one with room has every commit. (Going back to
+    1.2.0 or 1.1.0, and forward again: open and close the store once with the release that
+    had it last.)
+  - *The clock.* A machine set back five minutes hid every row of the last five from the
+    next server, and the running one's commits slept for as long. A store goes on from its
+    own last commit now, whatever the machine's clock says. An index that was made while
+    the clock was ahead was made a second time by the next server, empty; such a pair is
+    made one, from the rows, at the first start.
+  - *Doubled rows.* Asked to keep the version committed last, a `TRUNCATE` could keep the
+    other where one before it had taken the versions between away; a row of 30 000 versions
+    with a composite key took it minutes under the store's one guard.
+  - *`TRANSACTION BEGIN ... END`* runs on its caller's thread: a `SELECT`, an `ECHO` and a
+    `RETURN` in it are the procedure's. An `ECHO` there ended the server
+    ([doc/transaction.md](doc/transaction.md)). **Compile again what has the clause**;
+    other objects run as they are.
+  - *A disk that is full, without the journal* (`MEMORY/STORE_IO: FILE`, or `MEMORY/JOURNAL:
+    FALSE`): a row there is no room for is refused as it is inserted, and once a write or a
+    sync has been refused no commit says yes until the server is started again. The refusal
+    was forgotten at the next seek, and a commit made when there was room again said that
+    rows were kept which were nowhere.
+  - *More than 512 transactions at once*, bodies of `TRANSACTION BEGIN` among them: the next
+    one was begun without a name, and lost its rows to whoever met them. There is room for
+    16 384, and past that a begin is refused.
+  - *These pages*, which said of TLS, of NULLs and of a backup what was no longer so, or
+    never was.
 - **Rows that a release before 1.0.9 doubled are found, and made one where you ask
   (1.2.0).** A `TRUNCATE` says on the server's console how many rows of its table stand in
   two versions, which two clients' updates of one moment left, and how many share a
@@ -1062,7 +1094,8 @@ suite passes. Some things are known to be incomplete:
   it liked, and an index could be left in pieces with nothing to say so. A commit is now
   one write and one sync of a journal, `home/data/journal`, which the next start writes
   into the store's files before anything reads them; commits are about twice as fast for
-  it, one sync where there were six. A commit the disk refuses -- it is full -- is refused
+  it, one sync where there were six. (On macOS a sync is a barrier: the store is whole, and
+  the last commits before the cut may be missing.) A commit the disk refuses -- it is full -- is refused
   to the client, where it was said to be kept, and a page whose commit was refused is a
   500. A release before this one refuses a store whose journal still holds commits (start
   1.1.0 once with `MEMORY/JOURNAL: FALSE` to go back), and so does a second server on the

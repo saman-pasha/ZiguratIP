@@ -51,6 +51,13 @@ namespace Zigurat
   //   are synced once before a process's first (another may have written them
   //   without a journal), and a journal's groups before an open writes them into
   //   the files.
+  // * A sync that was refused is not asked again as it stands. Linux lets go of
+  //   the pages it could not write as if they were on the disk, and the next sync
+  //   says yes: what was in them is written again first, the header, a group, a
+  //   checkpoint's blocks, or a whole file.
+  // * And an open reads the disk: a journal that may have groups is synced, and what
+  //   the kernel holds of it let go, before a word of it is believed. What another
+  //   process was refused is not to be poured into the files from the kernel's memory.
   // * The files are synced before the journal's groups are given up. The new
   //   epoch has a salt of its own, every sum is seeded with it, and its header is
   //   synced before the first group is written over an old one: a journal whose
@@ -59,6 +66,12 @@ namespace Zigurat
   // * Lines count as said only once their group is synced. A group that was
   //   refused -- a full disk, a failed sync -- is taken out of the journal, and
   //   what it said is said by the next one, with what has changed since.
+  // * The header says beside which files the epoch began: by a sum of the hexmap and by
+  //   the time of the last commit, which stands at one place in the data file and is
+  //   never the same twice. Groups are poured into no others, but where a checkpoint has
+  //   written them since: a group with nothing in it says so, and is on the disk before
+  //   the first block is written, by an open too. Its room is taken with the group
+  //   before it, so that a disk that has filled since does not stand in its way.
   // * A group begins on a block of its own, so that writing it touches no block
   //   an earlier commit's end is in.
   // * All of it happens under the engine's exclusive guard, between two of its
@@ -198,7 +211,9 @@ namespace Zigurat
     // the store and refuses one it does not know, so it says JOURNAL from the
     // first group to a clean close. AND IT TELLS WHOSE A JOURNAL IS: one that holds
     // commits beside files whose mark is plain is another store's, and files whose
-    // mark says JOURNAL without one have lost theirs. Both are refused.
+    // mark says JOURNAL without one have lost theirs. Both are refused; and so are
+    // files that are not the ones the header knows, whatever their mark says, and one
+    // file without the other.
     static bool open(const std::string& journal, const std::string (&files)[2], const std::string& mark,
 		     beginning begin, bool wanted, refusal& refused);
 
@@ -217,11 +232,14 @@ namespace Zigurat
     // everything written so far is on the disk, as one group. False where it could
     // not be put there, with why() saying what refused it: nothing is lost by it,
     // and the next call says it again
-    bool flush();
+    bool flush(bool then_the_files = false);
 
     // an engine that promised nobody anything may be let go without a sync; what
     // was written is worth one (a sequence that was drawn from)
     void keep() { this->_worth = true; }
+
+    // where in the data file the time of the last commit stands (binarystream::stamp)
+    void stamp(std::int64_t at) { this->_stamp = at; }
 
     // what refused the last flush, for a message
     const std::string& why() const { return this->_why; }
@@ -235,12 +253,15 @@ namespace Zigurat
     ~storejournal();
     bool take(const std::string&, const std::string (&)[2], const std::string&, beginning, bool, refusal&);
     bool replay(const int (&)[2], refusal&, bool&, const bool (&)[2]);
-    bool begin_epoch(bool synced);
+    bool begin_epoch(bool synced, int map, int data);
+    bool say_writing(off_t at, std::uint64_t seq, const std::int64_t (&size)[2]);
+    bool settle(int file, int fd);
     bool checkpoint(bool closing);
     bool finish();
     void relieve();
     bool due() const { return this->_dirty >= this->_most || this->_tail >= (off_t)(this->_most * storeimage::BLOCK); }
     void say_mark(bool journal);
+    void take_ahead(off_t);
     bool put(const void*, std::size_t);
     bool spill();
     bool refuse(const char*);
@@ -257,12 +278,17 @@ namespace Zigurat
     std::uint64_t _salt;
     std::uint64_t _seq;
     off_t _tail;                       // where the next group goes
+    off_t _ahead;                      // the journal has its blocks up to here
+    std::int64_t _stamp;               // where the last commit's time is, or -1
     std::size_t _dirty;                // blocks written since the last checkpoint
     std::size_t _most;                 // how many before the next
     std::size_t _step;
     std::size_t _page;                 // the blocks of a page of memory
-    bool _groups;                      // this process has written one
+    bool _groups;                      // there may be some behind the header, this epoch's or not
     bool _worth;
+    bool _headed;                      // this epoch's header is on the disk
+    bool _writing;                     // and a group that says the files are being written
+    bool _lost[2];                     // a sync of the file was refused, and its pages may be gone
     char* _buffer;                     // a group on its way out
     std::size_t _room;
     std::size_t _held;

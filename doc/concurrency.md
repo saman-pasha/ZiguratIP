@@ -57,7 +57,7 @@ indexes, sequences, commit, rollback and truncate.
 streams directly and took no lock at all, so any `WHERE indexed_column == value`
 from two connections at once was the race above. It never showed in the test
 suite because nothing in the tree used an index from two threads; it showed the
-moment a real client did. `Test/test_contention.cpp` is that case, and several
+moment a real client did. `MVCCS-cicili/contention-test.cpp` is that case, and several
 more like it.
 
 ## What the isolation levels mean here
@@ -325,11 +325,6 @@ grows is everything an index entry has to walk past to reach them.
 **14 seconds on one run and 32 on the fifth**, identical work each time, while
 the store file grew 72KB. Not more data to find — more dead data to walk past.
 
-**And it could not be reclaimed**, because `TRUNCATE` refuses any table holding
-a NULL column: see `doc/truncate.md`. A store that has been written to for long
-enough therefore has no way back, which makes reading a NULL column the more
-urgent of the two bugs.
-
 `TRUNCATE` frees only rows that are committed as deleted and that no running
 statement or snapshot is still entitled to; live rows are untouched. It is safe
 against a table in use, since 1.0.5 for its indexes too, and is a vacuum rather
@@ -358,33 +353,6 @@ the length of a scan would deadlock against the first callback that allocates a
 page. A page allocated after the copy is not scanned, which is what a statement's
 fixed view means anyway.
 
-## Open: a reader can see another session's staged row
-
-`Test/test_concurrency.cpp`'s `readers_do_not_queue_behind_staged_writes` fails
-about **one run in three**, and has since well before the page-list fix above —
-measured at `416b86f` as 8 failures in 24 runs.
-
-Four sessions each stage an insert at `READ COMMITTED` and then scan; each must
-see only its own row. Intermittently one sees another's. What is established:
-
-* **It is not a transaction-id collision.** All four ids print distinct on a
-  failing run.
-* **It is not the page-list race.** Fixing that left the rate unchanged.
-* **`_read_committed` approves it legitimately.** Logged at the moment of the
-  dirty read, the control block reads `offline_state = INSERTED` with a
-  `create_time` earlier than the reader's snapshot — so `_alive_at` is right to
-  call it alive. A row that is only staged is presenting a control block that
-  says committed.
-
-So the fault is upstream of the visibility rules, in what a staged insert leaves
-in its control block or in when that becomes durable — not in the rules
-themselves.
-
-**This matters beyond the bug.** At a one-in-three false-failure rate this suite
-cannot validate a concurrency change: it reports a failure often enough that any
-new work looks broken, and a genuine regression looks like the usual flake. It
-should be fixed before anything else in this file is touched.
-
 ## What is still true and worth knowing
 
 * **A statement is the unit of consistency at `READ COMMITTED`, not a
@@ -410,21 +378,19 @@ should be fixed before anything else in this file is touched.
   headers changes the symbols they import. Loading one that no longer matches
   ends the process with a `symbol lookup error` from the dynamic linker, not a
   catchable exception. Recompile the objects after building the engine.
-* **Abandoned transactions hold their locks** until the thread that owned them
-  ends.
+* **An abandoned transaction holds its locks until its connection ends**, and is
+  rolled back then: at once where the client went, and after `SERVER/TIMEOUT` of
+  silence where it stays connected and says nothing.
 
 ## Testing it
 
-`Test/test_concurrency.cpp` drives Memory's own API from several threads.
-`Test/test_contention.cpp` drives the indexes, which is where the sharp edges
-were, and the transaction's own state. `Test/test_isolation.cpp` covers what
-each level promises a single reader.
-
-```sh
-home/bin/Test Contention
-home/bin/Test Isolation
-home/bin/Test Concurrency
-```
+`sh MVCCS-cicili/build.sh` builds the engine and runs its own checks, with no
+server up: `contention_test` (many threads on the indexes and on one row),
+`update_check` (two writers of one row at each level), `range_check` (a walk
+beside a writer), `vacuum_check` (a `TRUNCATE` beside other sessions),
+`fork_check`, `kill_check` and `journal_check` (a process killed, a machine
+stopped, between any two of its writes). `Test/run-update-e2e.sh` asks the same
+of a server and two clients.
 
 ## A private reader's buffer is not the file
 
@@ -474,7 +440,4 @@ Three changes close it, all in `MVCCS-cicili/mvccs-lib.cicili':
 Measured: `contention_test' zero failures over twenty rc-checked runs,
 filestream and mapstream stores both; that downstream twelve-worker test,
 three runs at totals exactly 34/24/60/59 with zero `no suspended machine', zero
-`missing chunk', zero lost connections; its embedded twin the same. The
-open staged-row note above predates this finding and its suite is retired;
-whether it was another face of the same stale read is not established
-here, only suspected.
+`missing chunk', zero lost connections; its embedded twin the same.

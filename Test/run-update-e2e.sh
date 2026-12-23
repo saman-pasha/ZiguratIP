@@ -79,7 +79,7 @@ serve() {
     tail -20 "$WORK/server.log" >&2
     exit 1
   fi
-  "$PROBE" "$2" $ZPORT > "$WORK/$2.txt" 2>&1 || STATUS=1
+  HPORT=$HPORT "$PROBE" "$2" $ZPORT > "$WORK/$2.txt" 2>&1 || STATUS=1
   sed 's/^/  /' "$WORK/$2.txt"
   kill -0 "$SERVER_PID" 2>/dev/null || { echo "  FAIL the server is gone"; STATUS=1; }
   stop_server

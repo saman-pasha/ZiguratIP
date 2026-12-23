@@ -47,6 +47,24 @@ namespace Zigurat
       std::uint64_t sum;
     };
 
+    // And behind it in the same sector, which a release before 1.2.1 does not look at:
+    // WHOSE FILES THE GROUPS GO INTO. The hexmap's sum as the epoch began, which says where
+    // rows are and whether they live; and the last commit's time, which the engine keeps at
+    // one place in the data file (AT) and which is no other moment's -- the hexmap alone
+    // comes round, since a row's stamps and what is in it are not there. Until a checkpoint
+    // begins to write the files from the groups. That is said by a group with no run in it,
+    // synced before the first block is written, and not here: this sector is not touched
+    // while a group stands behind it, since a stop may leave anything of one being written
+    const char FILES_MAGIC[8] = { 'Z', 'G', 'F', 'I', 'L', 'E', 'S', '1' };
+
+    struct files_head
+    {
+      char magic[8];
+      std::int64_t at;                 // where in the data file that time is, or -1
+      std::uint64_t is;                // the sum of the hexmap, of both files' lengths, and of it
+      std::uint64_t sum;               // of these, and of the header's
+    };
+
     const std::uint32_t GROUP = 0x50555247, END = 0x444E4547;
     const std::uint32_t NOTHING = 0x100;   // a run of zero bytes, which are not written out
 
@@ -165,6 +183,67 @@ namespace Zigurat
       return 1;
     }
 
+    // WHAT IS READ OF A FILE FROM HERE ON IS WHAT THE DISK HAS OF IT. A process that is
+    // gone may have left bytes that are the kernel's alone, and not only such as wait to be
+    // written, which the sync sees to: what a sync refused to write for it is there still
+    // to be read, and written by nobody (settle, below). So the kernel lets go of it all
+    bool of_the_disk(int fd)
+    {
+      if (!durable(fd)) return false;
+#if defined(__linux__)
+      (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+      return true;
+    }
+
+    // the hexmap's sum, of how long both files are, and of the 16 bytes at AT of the
+    // data file, -1 for none; false where one cannot be read
+    bool sum_of(int map, int data, off_t at_, char* buffer, std::size_t room, std::uint64_t& sum)
+    {
+      struct stat a, b;
+      if (::fstat(map, &a) != 0 || ::fstat(data, &b) != 0) return false;
+      sum = mixed(mixed(0x534C5546ull, (std::uint64_t)a.st_size), (std::uint64_t)b.st_size);
+      if (at_ >= 0) {
+	std::uint64_t last[2] = { 0, 0 };
+	if (at_ + (off_t)sizeof last <= b.st_size && read_at(data, (char*)last, sizeof last, at_) != 1) {
+	  if (errno == 0) errno = EIO;
+	  return false;
+	}
+	sum = summed(mixed(sum, (std::uint64_t)at_), last, sizeof last);
+      }
+      for (off_t at = 0; at < a.st_size; ) {
+	const std::size_t n = a.st_size - at < (off_t)room ? (std::size_t)(a.st_size - at) : room;
+	const int got = read_at(map, buffer, n, at);
+	if (got <= 0) {
+	  if (got == 0) errno = EIO;
+	  return false;
+	}
+	sum = summed(sum, buffer, n);
+	if (n % 8 != 0) {                // the last of it
+	  std::uint64_t rest = 0;
+	  std::memcpy(&rest, buffer + n / 8 * 8, n % 8);
+	  sum = mixed(sum, rest);
+	}
+	at += (off_t)n;
+      }
+      return true;
+    }
+
+    // a file's own bytes written over it, so that they are the kernel's to write again
+    bool written_over(int fd, char* buffer, std::size_t room)
+    {
+      struct stat st;
+      if (::fstat(fd, &st) != 0) return false;
+      for (off_t at = 0; at < st.st_size; ) {
+	const std::size_t n = st.st_size - at < (off_t)room ? (std::size_t)(st.st_size - at) : room;
+	const int got = read_at(fd, buffer, n, at);
+	if (got == 0) errno = EIO;
+	if (got <= 0 || !write_at(fd, buffer, n, at)) return false;
+	at += (off_t)n;
+      }
+      return true;
+    }
+
     // a name that was made is a name after a stop once its directory is synced
     void sync_directory_of(const std::string& path)
     {
@@ -200,6 +279,11 @@ namespace Zigurat
       const bool so = read_at(fd, bytes, 8, 0) == 1 && std::memcmp(bytes, JOURNAL_MARK, 8) == 0;
       ::close(fd);
       return so;
+    }
+
+    std::string lost(const std::string& journal)
+    {
+      return "the store's journal '" + journal + "' is gone, and with it what was committed since the last checkpoint. Put it back; or, to go on with the files as they are, remove the store's byteorder.bin";
     }
 
   }
@@ -495,8 +579,8 @@ namespace Zigurat
   // ==============================================================================
 
   storejournal::storejournal()
-    : _fd(-1), _mark_fd(-1), _marked(false), _told(false), _plain(false), _salt(0), _seq(0), _tail(0), _dirty(0), _most(0), _step(0), _page(1), _groups(false), _worth(false),
-      _buffer(nullptr), _room(0), _held(0), _at(0), _sum(0)
+    : _fd(-1), _mark_fd(-1), _marked(false), _told(false), _plain(false), _salt(0), _seq(0), _tail(0), _ahead(0), _stamp(-1), _dirty(0), _most(0), _step(0), _page(1), _groups(false), _worth(false),
+      _headed(false), _writing(false), _lost{false, false}, _buffer(nullptr), _room(0), _held(0), _at(0), _sum(0)
   {
     std::size_t limit = (std::size_t)64 << 20;
     if (const char* said = std::getenv("ZIGURATIP_JOURNAL_LIMIT")) {
@@ -527,16 +611,37 @@ namespace Zigurat
 
   // A GROUP THAT WAS REFUSED IS NOT THERE. Its bytes may all be, in the kernel's hands
   // or on the disk, and the commit it was for is told that it is none: cut off, or no
-  // group by its first word. What cannot be done either is undone by the next group, or
-  // at the close, which is owed one then
+  // group by its first word; and the next epoch begins with its header synced, by the
+  // next flush where this one's went out with the group, or at the close, which is owed
+  // one now. A HEADER THAT WENT WITH IT IS LOST: Linux lets go of the pages a sync could
+  // not write, as if they were on the disk, and says yes to the next sync. Left as it was,
+  // each commit after this one would stand behind a header that is nowhere
   bool storejournal::take_back(const char* what)
   {
     this->refuse(what);
     const int e = errno;
     static const char nothing[512] = { 0 };
-    if (::ftruncate(this->_fd, this->_tail) != 0 && !write_at(this->_fd, nothing, sizeof nothing, this->_tail)) this->_groups = true;
+    if (::ftruncate(this->_fd, this->_tail) != 0) (void)!write_at(this->_fd, nothing, sizeof nothing, this->_tail);
+    if (this->_ahead > this->_tail) this->_ahead = this->_tail;
+    if (!this->_headed) this->_tail = 0;
+    this->_groups = true;
     errno = e;
     return false;
+  }
+
+  // THE BLOCKS UP TO THERE ARE THE JOURNAL'S, whatever the disk is asked for by others:
+  // the group that says the files are being written stands behind the last one, and an
+  // open on a full disk has to write it (replay). A megabyte at a time, and as much as
+  // is needed where that is not to be had. A filesystem that takes no room ahead, or has
+  // none, is no reason to refuse a commit whose group is there
+  void storejournal::take_ahead(off_t end)
+  {
+    if (end <= this->_ahead) return;
+    const int e = errno;
+    const off_t much = end + ((off_t)1 << 20);
+    if (mapbuf::take_blocks(this->_fd, this->_ahead, much)) this->_ahead = much;
+    else if (mapbuf::take_blocks(this->_fd, this->_ahead, end)) this->_ahead = end;
+    errno = e;
   }
 
   bool storejournal::spill()
@@ -566,9 +671,18 @@ namespace Zigurat
   // SYNCED is this header on the disk before a group is written over an old one: a
   // journal under the old header, its first groups there still and its later ones
   // written over, would put the lines of the first over the files that have the
-  // last's. Without it no group may be behind it that is whole.
-  bool storejournal::begin_epoch(bool synced)
+  // last's. Without it no group may be behind it that is whole. MAP and DATA are the
+  // files as they are now, or -1 where no group is to follow.
+  bool storejournal::begin_epoch(bool synced, int map, int data)
   {
+    this->_headed = this->_writing = false;
+    files_head of;
+    std::memset(&of, 0, sizeof of);
+    if (map >= 0) {
+      std::memcpy(of.magic, FILES_MAGIC, sizeof of.magic);
+      of.at = this->_stamp;
+      if (!sum_of(map, data, (off_t)of.at, this->_buffer, this->_room, of.is)) return false;
+    }
     char sector[512];
     std::memset(sector, 0, sizeof sector);
     header h;
@@ -579,19 +693,50 @@ namespace Zigurat
     h.marked = this->_told ? 1 : 0;
     h.sum = summed(0, &h, offsetof(header, sum));
     std::memcpy(sector, &h, sizeof h);
+    of.sum = summed(h.sum, &of, offsetof(files_head, sum));
+    if (map >= 0) std::memcpy(sector + sizeof h, &of, sizeof of);
     this->_salt = h.salt;
     this->_seq = 0;
     this->_tail = 0;                   // until the header is there, no group is
     if (!write_at(this->_fd, sector, sizeof sector, 0)) return false;
     if (synced && !durable(this->_fd)) return false;
+    this->_headed = synced;
     this->_tail = HEAD;
     return true;
   }
 
+  // THE FILES ARE ABOUT TO BE WRITTEN: a group with nothing in it, behind the last one, at
+  // AT. SIZE is what the last one says of the files, for a release that reads this one so
+  bool storejournal::say_writing(off_t at, std::uint64_t seq, const std::int64_t (&size)[2])
+  {
+    struct { group_head head; run_head end; } is;
+    std::memset(&is, 0, sizeof is);
+    is.head = { GROUP, 2, seq, { size[0], size[1] } };
+    is.end.what = END;
+    is.end.at = summed(seeded(this->_salt, seq), &is, offsetof(run_head, at) + sizeof is.head);
+    return write_at(this->_fd, (const char*)&is, sizeof is, at);
+  }
+
+  // ONE OF THE FILES AS IT STANDS, ON THE DISK. What a sync was refused for is not asked
+  // again as it is: the kernel holds those pages for written from then on, and the next
+  // sync would have nothing to do. The file is written over itself first, whole, since
+  // nobody says which pages they were; at once, while the kernel still has them
+  bool storejournal::settle(int file, int fd)
+  {
+    if (this->_lost[file] && !written_over(fd, this->_buffer, this->_room)) return false;
+    this->_lost[file] = false;
+    if (durable(fd)) return true;
+    const int e = errno;
+    this->_lost[file] = !written_over(fd, this->_buffer, this->_room);
+    errno = e;
+    return false;
+  }
+
   // WHAT CHANGED SINCE THE LAST GROUP, AS ONE. Nothing is taken for said before
   // the sync: refused at any step, the lines stay as they are, and the next flush
-  // writes them again, at this same place.
-  bool storejournal::flush()
+  // writes them again, at this same place. THEN_THE_FILES says that a checkpoint is next,
+  // and the journal says so in the same sync.
+  bool storejournal::flush(bool then_the_files)
   {
     bool any = false;
     for (const auto& image : this->_images)
@@ -605,10 +750,10 @@ namespace Zigurat
       // process that had no journal, all of it in the kernel's hands. Then the mark,
       // and then the header: synced where this process's groups are behind it, and
       // with the group where the open has left none
-      for (const auto& image : this->_images)
-	if (!durable(image->_fd)) return this->refuse("cannot sync the store beside");
+      for (int f = 0; f < 2; f++)
+	if (!this->settle(f, this->_images[f]->_fd)) return this->refuse("cannot sync the store beside");
       if (!this->_told) this->say_mark(true);
-      if (!this->begin_epoch(this->_groups)) return this->refuse("cannot write the store's journal");
+      if (!this->begin_epoch(this->_groups, this->_images[0]->_fd, this->_images[1]->_fd)) return this->refuse("cannot write the store's journal");
     }
 
     this->_at = this->_tail;
@@ -667,11 +812,21 @@ namespace Zigurat
     end.at = this->_sum;
     ok = ok && this->put(&end.at, sizeof end.at) && this->spill();
     if (!ok) return this->take_back("cannot write the store's journal");
+    const off_t next = (off_t)(((std::size_t)this->_at + storeimage::BLOCK - 1) / storeimage::BLOCK * storeimage::BLOCK);
+    this->take_ahead(next + (off_t)storeimage::BLOCK);
+    // (where it cannot be said here, the checkpoint says it before it writes)
+    const bool said = then_the_files && !this->_writing && this->say_writing(next, this->_seq + 1, head.size);
     if (!durable(this->_fd)) return this->take_back("cannot sync the store's journal");
 
+    this->_headed = true;
     this->_groups = true;
     this->_seq++;
-    this->_tail = (off_t)(((std::size_t)this->_at + storeimage::BLOCK - 1) / storeimage::BLOCK * storeimage::BLOCK);
+    this->_tail = next;
+    if (said) {
+      this->_writing = true;
+      this->_seq++;
+      this->_tail += (off_t)storeimage::BLOCK;
+    }
     for (const auto& image : this->_images) {
       for (storeimage::segment* of = image->_fresh; of != nullptr; of = of->next) {
 	const std::size_t blocks = (image->_mask + 1) / storeimage::BLOCK;
@@ -694,6 +849,16 @@ namespace Zigurat
   // the middle of it costs nothing: the open writes them all again.
   bool storejournal::checkpoint(bool closing)
   {
+    bool any = false;
+    for (const auto& image : this->_images)
+      for (std::size_t i = 0; i < image->_mapped; i++) any = any || image->_segments[i]->stale_blocks != 0;
+    if (any && !this->_writing) {
+      const std::int64_t size[2] = { (std::int64_t)this->_images[0]->size(), (std::int64_t)this->_images[1]->size() };
+      if (!this->say_writing(this->_tail, this->_seq, size) || !durable(this->_fd)) return this->take_back("cannot write the store's journal");
+      this->_writing = true;
+      this->_seq++;
+      this->_tail += (off_t)storeimage::BLOCK;
+    }
     for (const auto& image : this->_images)
       if (!image->write_stale()) return this->refuse("cannot write the store beside");
     for (const auto& image : this->_images)
@@ -703,10 +868,11 @@ namespace Zigurat
       // synced, before the mark says the files are whole: whoever writes them next may
       // know no journal, and would leave this one's groups to be written over his
       this->_told = false;
-      begun = this->begin_epoch(false) && ::ftruncate(this->_fd, (off_t)HEAD) == 0 && durable(this->_fd);
+      begun = this->begin_epoch(false, -1, -1) && ::ftruncate(this->_fd, (off_t)HEAD) == 0 && durable(this->_fd);
     } else {
       // refused, it is the next flush's to do (_tail is 0 until it is done)
-      begun = this->begin_epoch(true);
+      begun = this->begin_epoch(true, this->_images[0]->_fd, this->_images[1]->_fd);
+      if (!begun) this->_tail = 0;
     }
     // at a close too: a thread that has read the store may hold the image for its life
     for (const auto& image : this->_images) image->forget_stale(true);
@@ -719,7 +885,7 @@ namespace Zigurat
   // enough has gathered. What refuses it now is asked again after as much more
   void storejournal::relieve()
   {
-    if (this->flush() && this->checkpoint(false)) this->_most = this->_step;
+    if (this->flush(true) && this->checkpoint(false)) this->_most = this->_step;
     else this->_most += this->_step;
   }
 
@@ -728,7 +894,7 @@ namespace Zigurat
     bool ok = true;
     // a process that promised nothing leaves nothing: what it wrote is an open
     // transaction's, and the open's own notes
-    if (this->_groups || this->_worth) ok = this->flush() && this->checkpoint(true);
+    if (this->_groups || this->_worth) ok = this->flush(true) && this->checkpoint(true);
     if (ok && this->_marked) this->say_mark(false);
     return ok;
   }
@@ -786,20 +952,27 @@ namespace Zigurat
     };
   }
 
-  // THE WHOLE GROUPS OF THE LAST EPOCH, IN ORDER, INTO THE FILES. Each is read
-  // through before a line of it is used. No image is there yet: a journal is written
-  // out whatever memory there is
+  // THE WHOLE GROUPS OF THE LAST EPOCH, IN ORDER, INTO THE FILES. All of them are read
+  // through before a line of one is used, and then again, a line at a time. No image is
+  // there yet: a journal is written out whatever memory there is
   bool storejournal::replay(const int (&fds)[2], refusal& refused, bool& any, const bool (&gone)[2])
   {
     any = false;
+    // (nothing to be asked for of one that says it has none, and is no longer than that)
+    struct stat st;
+    if ((this->_marked || ::fstat(this->_fd, &st) != 0 || st.st_size > (off_t)HEAD) && !of_the_disk(this->_fd)) {
+      refused = { errno, -1, "" };
+      return false;
+    }
+    char sector[512];
     header h;
-    std::memset(&h, 0, sizeof h);
-    const int had = read_at(this->_fd, (char*)&h, sizeof h, 0);
+    const int had = read_at(this->_fd, sector, sizeof sector, 0);
     if (had < 0) {
       refused = { errno, -1, "" };
       return false;
     }
     if (had == 0) return true;
+    std::memcpy(&h, sector, sizeof h);
     if (std::memcmp(h.magic, MAGIC, sizeof h.magic) != 0) return true;
     if (h.order == __builtin_bswap64(ORDER)) {
       refused = { 0, -1, "the store was written on a machine of the OTHER byte order, and its journal '" + this->_path + "' holds what its files do not" };
@@ -808,13 +981,68 @@ namespace Zigurat
     if (h.order != ORDER || h.files != 2 || h.sum != summed(0, &h, offsetof(header, sum))) return true;
     this->_salt = h.salt;
 
+    std::uint64_t groups = 0;          // the whole ones there are
+    bool writing = false;              // and one of them says that the files were being written
+    std::int64_t size[2] = { 0, 0 };
     off_t start = HEAD;
     char lines[4096], zeros[4096];
     std::memset(zeros, 0, sizeof zeros);
-    for (std::uint64_t seq = 0; ; seq++) {
-      off_t end = 0;
-      for (int pass = 0; pass < 2; pass++) {
+    for (int pass = 0; pass < 2; pass++) {
+      if (pass == 1) {
+	if (groups == 0) return true;
+	any = true;
+	// what a checkpoint wrote there is in no group: the file itself is lost
+	for (int f = 0; f < 2; f++)
+	  if (gone[f]) {
+	    refused = { 0, f, "a file of the store is gone, '" + this->_files[f] + "', and its journal '" + this->_path +
+	      "' has only what was written since the last checkpoint. Put the file back; or, to begin without what the journal holds, remove it and the store's byteorder.bin" };
+	    return false;
+	  }
+	// THE FILES ARE NOT THIS JOURNAL'S. The mark says JOURNAL from before the first
+	// group until the journal is empty, both synced: over a plain one it is the
+	// journal of a store that was here, and the files were put in their place
+	if (h.marked != 0 && this->_plain) {
+	  refused = { 0, -1, "the store's files say they are whole, and its journal '" + this->_path +
+	    "' holds commits that are not in them: they are not of one store. If the files were put back from a backup, remove the journal; if byteorder.bin was made anew, write JOURNAL and a newline into it" };
+	  return false;
+	}
+	// nor where the hexmap is not the one its epoch began beside. A server is ended by a
+	// signal: its mark says JOURNAL in the store and in every backup of it
+	files_head of;
+	std::memcpy(&of, sector + sizeof h, sizeof of);
+	if (std::memcmp(of.magic, FILES_MAGIC, sizeof of.magic) == 0 && of.sum == summed(h.sum, &of, offsetof(files_head, sum)) && !writing) {
+	  std::uint64_t is = 0;
+	  if (!sum_of(fds[0], fds[1], (off_t)of.at, this->_buffer, this->_room, is)) {
+	    refused = { errno, 0, "" };
+	    return false;
+	  }
+	  if (of.is != is) {
+	    refused = { 0, -1, "the store's files are not the ones its journal '" + this->_path +
+	      "' was written beside: they are not of one store, or not of one moment. If a release before 1.2.1 opened the store last, open it once more with that one. If the files were put back from a backup, put its journal back too; or, where it has none, remove this one and the store's byteorder.bin" };
+	    return false;
+	  }
+	  // FROM HERE ON THEY ARE AT NO MOMENT OF THEIRS, and the journal says so before a
+	  // byte of them is written. Refused, nothing was written, and the open is the next
+	  // one's to do: poured without it and cut short -- by the same full disk, at the
+	  // first line that makes a file longer -- the store would be met by the refusal
+	  // above ever after
+	  if (::fstat(this->_fd, &st) != 0 || !this->say_writing(start, groups, size) || !durable(this->_fd)) {
+	    const int e = errno;
+	    (void)!::ftruncate(this->_fd, st.st_size);
+	    refused = { e, -1, "" };
+	    return false;
+	  }
+	  groups++;
+	}
+	start = HEAD;
+      }
+      for (std::uint64_t seq = 0; pass == 0 || seq < groups; seq++) {
 	reader r = { this->_fd, this->_buffer, this->_room, start, 0, 0, 0 };
+	// read whole a moment ago
+	const auto twice = [&] () -> bool {
+	  refused = { 0, -1, "the store's journal '" + this->_path + "' does not read the same twice" };
+	  return false;
+	};
 	// A READ THE DISK REFUSED IS NOT THE JOURNAL'S END: taken for it, the open would
 	// go on without the commits behind it, and the next one write over them
 	const auto unread = [&] () -> bool {
@@ -826,33 +1054,14 @@ namespace Zigurat
 	std::uint64_t sum = seeded(this->_salt, seq);
 	if (!r.take(&head, sizeof head)) {
 	  if (unread()) return false;
+	  if (pass == 1) return twice();
 	  break;
 	}
-	if (head.magic != GROUP || head.files != 2 || head.seq != seq || head.size[0] < 0 || head.size[1] < 0) break;
-	sum = summed(sum, &head, sizeof head);
-	if (pass == 1 && !any) {
-	  // what a checkpoint wrote there is in no group: the file itself is lost
-	  for (int f = 0; f < 2; f++)
-	    if (gone[f]) {
-	      refused = { 0, f, "a file of the store is gone, '" + this->_files[f] + "', and its journal '" + this->_path +
-		"' has only what was written since the last checkpoint. Put the file back; or, to begin without what the journal holds, remove it and the store's byteorder.bin" };
-	      return false;
-	    }
-	  // THE FILES ARE NOT THIS JOURNAL'S. The mark says JOURNAL from before the first
-	  // group until the journal is empty, both synced: over a plain one it is the
-	  // journal of a store that was here, and the files were put in their place
-	  if (h.marked != 0 && this->_plain) {
-	    refused = { 0, -1, "the store's files say they are whole, and its journal '" + this->_path +
-	      "' holds commits that are not in them: they are not of one store. If the files were put back from a backup, remove the journal; if byteorder.bin was made anew, write JOURNAL and a newline into it" };
-	    return false;
-	  }
-	  // and it is on the disk before a block of the files is written from it: a
-	  // killed process's last group may be in the kernel's hands alone
-	  if (!durable(this->_fd)) {
-	    refused = { errno, -1, "" };
-	    return false;
-	  }
+	if (head.magic != GROUP || head.files != 2 || head.seq != seq || head.size[0] < 0 || head.size[1] < 0) {
+	  if (pass == 1) return twice();
+	  break;
 	}
+	sum = summed(sum, &head, sizeof head);
 	bool whole = false;
 	std::uint32_t runs = 0;
 	while (true) {
@@ -890,23 +1099,22 @@ namespace Zigurat
 	}
 	if (unread()) return false;
 	if (!whole) {
-	  if (pass == 0) break;
-	  // read whole a moment ago, and part of it is in the files
-	  refused = { 0, -1, "the store's journal '" + this->_path + "' does not read the same twice" };
-	  return false;
+	  if (pass == 1) return twice();
+	  break;
 	}
-	end = r.at;
-	if (pass == 1) {
-	  any = true;
+	if (pass == 0) {
+	  groups++;
+	  writing = writing || runs == 0;
+	  size[0] = head.size[0]; size[1] = head.size[1];
+	} else {
 	  for (int f = 0; f < 2; f++)
 	    if (::ftruncate(fds[f], (off_t)head.size[f]) != 0) {
 	      refused = { errno, f, "" };
 	      return false;
 	    }
 	}
+	start = (off_t)(((std::size_t)r.at + storeimage::BLOCK - 1) / storeimage::BLOCK * storeimage::BLOCK);
       }
-      if (end == 0) break;
-      start = (off_t)(((std::size_t)end + storeimage::BLOCK - 1) / storeimage::BLOCK * storeimage::BLOCK);
     }
     return true;
   }
@@ -963,7 +1171,7 @@ namespace Zigurat
     // rest of a checkpoint if one was under way. Opened, the store would be as it was
     // at some moment before, or at two of them, and nobody told
     if (made && this->_marked && begin != emptied) {
-      refused = { 0, -1, "the store's journal '" + journal + "' is gone, and with it what was committed since the last checkpoint. Put it back; or, to go on with the files as they are, remove the store's byteorder.bin" };
+      refused = { 0, -1, lost(journal) };
       ::unlink(journal.c_str());
       return false;
     }
@@ -1016,16 +1224,16 @@ namespace Zigurat
 	  return shut();
 	}
     // The files whole and synced, and then the journal empty and synced: a process
-    // begins with neither owing the other anything. A journal without a group is left
-    // as it is, and every one is the first group's to begin (_tail is 0): a process that
-    // only reads writes nothing
+    // begins with neither owing the other anything
     if (any)
       for (int f = 0; f < 2; f++)
-	if (!durable(fds[f])) {
+	if (!this->settle(f, fds[f])) {
 	  refused = { errno, f, "" };
 	  return shut();
 	}
-    if (any && !(this->begin_epoch(false) && ::ftruncate(this->_fd, (off_t)HEAD) == 0 && durable(this->_fd))) {
+    // A journal without a group is left as it is, and every one is the first group's to
+    // begin (_tail is 0): a process that only reads writes nothing
+    if (any && !(this->begin_epoch(false, -1, -1) && ::ftruncate(this->_fd, (off_t)HEAD) == 0 && durable(this->_fd))) {
       // met again, it writes the same lines over the same files, or is empty
       refused = { errno, -1, "" };
       return shut();
@@ -1074,6 +1282,15 @@ namespace Zigurat
     refused = { 0, -1, "" };
     if (const char* said = std::getenv("ZIGURATIP_JOURNAL")) if (std::strcmp(said, "0") == 0) wanted = false;
     struct stat st;
+    // ONE FILE WITHOUT THE OTHER IS NO STORE. Made anew it would be an empty one beside a
+    // full one, and the engine would take every page of that for free
+    if (begin == kept)
+      for (int f = 0; f < 2; f++)
+	if (::stat(files[f].c_str(), &st) != 0 && errno == ENOENT && ::stat(files[1 - f].c_str(), &st) == 0 && st.st_size > 0) {
+	  refused = { 0, f, "a file of the store is gone, '" + files[f] + "', and '" + files[1 - f] +
+	    "' is nothing without it. Put it back; or, to begin with an empty store, take the other away too" };
+	  return false;
+	}
     // no journal is asked for, and none is there to be written out, nor was
     if (!wanted && ::stat(journal.c_str(), &st) != 0 && !says_journal(mark)) return true;
 
@@ -1085,6 +1302,12 @@ namespace Zigurat
     if (!made->take(journal, files, mark, begin, wanted, refused)) {
       const bool unmade = refused.file == -1 && refused.why.empty() && ::stat(journal.c_str(), &st) != 0;
       delete made;
+      // nor is it what it was, where the mark says that a journal had commits of it
+      if (unmade && begin != emptied && says_journal(mark)) {
+	refused.why = lost(journal) + ". (Nor can another be made: " + std::strerror(refused.error) + ")";
+	refused.error = 0;
+	return false;
+      }
       // A STORE THAT CAN HAVE NO JOURNAL IS OPENED WITHOUT ONE, saying so: its
       // directory may not be written, or the disk is full. It is what it was
       if (unmade) {

@@ -44,6 +44,8 @@
         (method clear () (out void))
         (method keeps_order () (out bool))
         (method keep () (out void))
+        (method stamp ((int64_t at)) (out void))
+        (method beside ((binarystream & other)) (out void))
         (method sync_to_disk () (out bool)))))
   (stream-decls)
 
@@ -350,6 +352,22 @@
                              (cast llong next) (cast llong (- next now)))))
         (return (cast time_t next))))
 
+    ;; THE CLOCK IS THE STORE'S, NOT THE MACHINE'S (1.2.1). Every row is
+    ;; judged by its stamps against others', and through 1.2.0 a process
+    ;; began from the wall clock whatever the store's rows said. A machine
+    ;; whose clock was set back, one that starts before it has asked for the
+    ;; time, a store carried to a host that is behind: what had been
+    ;; committed was born after every read that began, and nobody saw it
+    ;; until the clock came by again; an UPDATE of such a row met none. So
+    ;; the last commit's stamp stays in the store (transaction_spent), and
+    ;; the open goes on from there, as a TRUNCATE does from the latest it
+    ;; reads. Ahead of the wall for as long as that takes, each stamp is the
+    ;; one before and one
+    (func clock_raise ((int64_t stamp)) (out void)
+      (pthread_mutex_lock (aof clock_access))
+      (if (> stamp clock_last) (set clock_last stamp))
+      (pthread_mutex_unlock (aof clock_access)))
+
     ;; HOW FAR THIS PROCESS'S CLOCK HAS RUN AHEAD OF REAL TIME, in
     ;; microseconds, and 0 or less when it has not. The synthesised
     ;; clock_last + 1 above is what makes that possible: a burst of calls
@@ -391,9 +409,18 @@
     ;; that outran the clock, slept through in one call. A commit pays it
     ;; BEFORE it takes its stamp, with the streams guard given back
     ;; (commit_transaction, 1.0.6), and so writes no time that has not come.
+    ;;
+    ;; BUT A LEAD NO BURST MAKES IS NOT WAITED OUT (1.2.1). A second and more
+    ;; is a wall clock that was set back under the process, or that the store
+    ;; is ahead of from its open on; through 1.2.0 every commit slept for the
+    ;; whole of it, five minutes for a clock five minutes back. The next
+    ;; process goes on from the last commit's stamp by itself (clock_raise)
+    (var const int64_t CLOCK_WAIT_MOST . 1000000)
+
     (func clock_settle ((time_t stamp)) (out void)
       (let ((int64_t target . #'(cast int64_t stamp))
             (int64_t now . #'(mvccs_wall_micros)))
+        (if (> (- target now) CLOCK_WAIT_MOST) (return))
         (warn! (if (> (- target now) 1000)
                    (fprintf stderr "mvccs[t%04zx] commit waits %lld us for the wall clock\n"
                             (bitand (cast size_t (pthread_self)) 65535)
@@ -683,7 +710,7 @@
   ;; Transaction -- transaction.hpp/.cpp. One per session thread, held
   ;; through a thread-local pointer (Cicili's thread-local is __thread,
   ;; which cannot run constructors -- so the lifecycle is explicit:
-  ;; memory_begin_transaction creates it, thread end abandons it).
+  ;; begin_transaction creates it, engine_thread_end lets it go).
   ;; ==================================================================
   (struct TxnEntry
     (member time_t at)
@@ -706,9 +733,20 @@
     (member TxnEntry * ctx_head)
     (member TxnEntry * ctx_tail)
     ;; its entry among the open reads while it is open at SNAPSHOT
-    (member OpenRead snapshot))
+    (member OpenRead snapshot)
+    ;; the one that waits while this one runs, on the same thread: engine_apart
+    (member Transaction * outer))
 
   (thread-local) (var Transaction * tl_txn . nil)
+
+  ;; whether TRANSACTION_ID is of those that wait for this thread's own
+  (func transaction_calls ((size_t transaction_id)) (out bool)
+    (if (== tl_txn nil) (return #f))
+    (let ((const Transaction * t . #'(-> tl_txn outer)))
+      (while (!= t nil)
+        (if (== (-> t id) transaction_id) (return #t))
+        (set t (-> t outer))))
+    (return #f))
 
   ;; ---- the live-transaction registry ------------------------------
   ;; Which transaction ids are between begin and commit-or-rollback
@@ -722,13 +760,19 @@
   ;; whose transaction is still open CONTINUES it -- the id and its
   ;; registration stand, see begin_transaction -- so an open
   ;; transaction is never orphaned by beginning again.
-  ;; 512 slots holds one live transaction per thread plus every slot a
-  ;; thread abandoned and has not yet re-begun over -- far above any
-  ;; real thread count here. A full table would leave a live id
-  ;; unregistered and its locks breakable, so the headroom is the point.
+  ;;
+  ;; A TRANSACTION THAT HAS NO PLACE HERE IS NOT BEGUN (1.2.1). Its id would
+  ;; be nobody's, its locks debris to whoever met one, and its rows taken
+  ;; back under it while its commit said yes. Through 1.2.0 a full table of
+  ;; 512 let it begin and said nothing: far above any count of threads, but a
+  ;; thread may have several, one inside another, or a session of cocolog's
+  ;; each. LIVE_TXN_TOP is past the last place in use, so that what is asked
+  ;; at every lock met is as long as the transactions there are
   (var pthread_mutex_t live_txn_access . PTHREAD_MUTEX_INITIALIZER)
-  (var size_t live_txn_ids [512])            ;; zero marks an empty slot
-  (var size_t live_txn_waits [512])          ;; whom that one waits for, or 0
+  (var const int LIVE_TXN_MOST . 16384)
+  (var size_t live_txn_ids [16384])          ;; zero marks an empty slot
+  (var size_t live_txn_waits [16384])        ;; whom that one waits for, or 0
+  (var int live_txn_top . 0)
   (thread-local) (var size_t tl_live_txn . 0)
   (var size_t txn_id_base . 0)
   (var size_t txn_id_serial . 0)
@@ -738,9 +782,9 @@
     (let ((bool found . #f))
       (pthread_mutex_lock (aof live_txn_access))
       (let ((int i . 0))
-        (while (< i 512)
+        (while (< i live_txn_top)
           (if (== (nth i live_txn_ids) transaction_id)
-              (block (set found #t) (set i 512))
+              (block (set found #t) (set i live_txn_top))
             (set i (+ i 1)))))
       (pthread_mutex_unlock (aof live_txn_access))
       (return found)))
@@ -755,11 +799,11 @@
           (size_t at . whom)
           (int hops . 0))
       (pthread_mutex_lock (aof live_txn_access))
-      (for ((int i . 0)) (< i 512) ((++ i))
+      (for ((int i . 0)) (< i live_txn_top) ((++ i))
         (if (== (nth i live_txn_ids) me) (set (nth i live_txn_waits) whom)))
-      (while (and (not closed) (and (!= at (cast size_t 0)) (< hops 512)))
+      (while (and (not closed) (and (!= at (cast size_t 0)) (< hops live_txn_top)))
         (let ((size_t next . 0))
-          (for ((int i . 0)) (< i 512) ((++ i))
+          (for ((int i . 0)) (< i live_txn_top) ((++ i))
             (if (== (nth i live_txn_ids) at) (set next (nth i live_txn_waits))))
           (set closed (and (!= next (cast size_t 0)) (== next me)))
           (set at next)
@@ -767,36 +811,37 @@
       (pthread_mutex_unlock (aof live_txn_access))
       (return closed)))
 
+  ;; ID's place given back, under the mutex
+  (func transaction_unplace ((size_t id)) (out void)
+    (for ((int i . 0)) (< i live_txn_top) ((++ i))
+      (if (== (nth i live_txn_ids) id)
+          (set (nth i live_txn_ids) (cast size_t 0))))
+    (while (and (> live_txn_top 0) (== (nth (- live_txn_top 1) live_txn_ids) (cast size_t 0)))
+      (set live_txn_top (- live_txn_top 1))))
+
   (func transaction_retire ((size_t transaction_id)) (out void)
     (pthread_mutex_lock (aof live_txn_access))
-    (let ((int i . 0))
-      (while (< i 512)
-        (if (== (nth i live_txn_ids) transaction_id)
-            (set (nth i live_txn_ids) (cast size_t 0)))
-        (set i (+ i 1))))
+    (if (!= transaction_id (cast size_t 0)) (transaction_unplace transaction_id))
     (if (== tl_live_txn transaction_id) (set tl_live_txn (cast size_t 0)))
     (pthread_mutex_unlock (aof live_txn_access)))
 
   (func transaction_register ((size_t fresh_id)) (out void)
-    (pthread_mutex_lock (aof live_txn_access))
-    (let ((int i . 0))
+    (let ((int at . 0))
+      (pthread_mutex_lock (aof live_txn_access))
       ;; the thread's previous transaction, if it never ended, ends here
-      (if (!= tl_live_txn (cast size_t 0))
+      (if (!= tl_live_txn (cast size_t 0)) (transaction_unplace tl_live_txn))
+      (set tl_live_txn (cast size_t 0))
+      (while (and (< at live_txn_top) (!= (nth at live_txn_ids) (cast size_t 0)))
+        (set at (+ at 1)))
+      (if (< at LIVE_TXN_MOST)
           (block
-            (while (< i 512)
-              (if (== (nth i live_txn_ids) tl_live_txn)
-                  (set (nth i live_txn_ids) (cast size_t 0)))
-              (set i (+ i 1)))
-            (set i 0)))
-      (while (< i 512)
-        (if (== (nth i live_txn_ids) (cast size_t 0))
-            (block
-              (set (nth i live_txn_ids) fresh_id)
-              (set (nth i live_txn_waits) (cast size_t 0))
-              (set i 512))
-          (set i (+ i 1)))))
-    (set tl_live_txn fresh_id)
-    (pthread_mutex_unlock (aof live_txn_access)))
+            (set (nth at live_txn_ids) fresh_id)
+            (set (nth at live_txn_waits) (cast size_t 0))
+            (if (== at live_txn_top) (set live_txn_top (+ at 1)))
+            (set tl_live_txn fresh_id)))
+      (pthread_mutex_unlock (aof live_txn_access))
+      (if (>= at LIVE_TXN_MOST)
+          (throw* (MemoryException "too many transactions are open at once: none can be begun until one has ended")))))
 
   (var IsolationLevel default_isolation_level . READ_COMMITTED)
 
@@ -1008,10 +1053,19 @@
     (pthread_mutex_unlock (aof serialize_access))
     (pthread_cond_signal (aof serialize_cv)))
 
+  ;; whether T runs in its caller's turn: that one does nothing until T is over,
+  ;; and nobody else has it meanwhile (engine_apart)
+  (func turn_is_callers ((const Transaction * t)) (out bool)
+    (set t (-> t outer))
+    (while (!= t nil)
+      (if (!= (-> t turn) 0) (return #t))
+      (set t (-> t outer)))
+    (return #f))
+
   ;; whether T has the turn, waited for. BOUNDED, like a row lock: an unbounded
   ;; wait turns one silent client into every other connection's hang
   (func turn_wait ((Transaction * t)) (out bool)
-    (if (!= (-> t turn) 0) (return #t))
+    (if (or (!= (-> t turn) 0) (turn_is_callers t)) (return #t))
     (pthread_mutex_lock (aof serialize_access))
     (let ((int waited_ms . 0))
       (while (!= serialize_counter 0)
@@ -1143,7 +1197,11 @@
     ;; until memory_mended -- see "A WRITER CUT IN THE MIDDLE OF A TREE"
     (member int cut)
     (member CutMark * cut_tables)
-    (member CutMark * cut_marks))
+    (member CutMark * cut_marks)
+    ;; the store's clock: the record that keeps it, by where its data is, 0
+    ;; for none, and what it says -- see transaction_spent
+    (member int64_t clock_at)
+    (member int64_t clock_kept))
 
   ;; the cache's hooks into the memory tier, defined with the tree below
   (decl) (func bt_cache_new () (out void *))
@@ -2454,6 +2512,50 @@
       ((-> (-> m data_io) write_std_size) (cast size_t transaction_id))
       ((-> (-> m data_io) write_std_time) (cast time_t commit_time))))
 
+  ;; THE STORE'S CLOCK IS THE RECORD WHOSE DATA IS AT AT, and says STAMP. The
+  ;; one before says nothing any more: a time that is not the last commit's
+  ;; stands nowhere, so the place and the time together are one moment's of
+  ;; one store, which is what its journal knows the files by (binarystream::
+  ;; stamp). In this order: cut between the two there are both, and the later
+  ;; one is the clock
+  (func clock_moved ((Memory * m) (int64_t at) (int64_t stamp)) (out void)
+    (if (and (!= (-> m clock_at) 0) (!= (-> m clock_at) at))
+        (let ((int64_t none . 0))
+          (stream_put (-> m data_io) (+ (-> m clock_at) 8) (cast (const uint8_t *) (aof none)) 8)))
+    (set (-> m clock_at) at)
+    (set (-> m clock_kept) stamp)
+    ((-> (-> m data_io) stamp) at))
+
+  ;; THE INTENTION CARRIED OUT, and its record made the store's clock (1.2.1):
+  ;; of nobody's transaction, and with the time of the last commit there was,
+  ;; where the time was cleared before. Its id goes first: cut between the two
+  ;; it is the same. NOBODY'S IS 0, WHICH EVERY SETTLED ROW SAYS TOO: such a
+  ;; record licenses none (memory_initialize). An open keeps the latest of
+  ;; them; an earlier release finds a record that licenses no row, and takes
+  ;; it back as it did
+  (func transaction_spent ((Memory * m) (time_t commit_time)) (out void)
+    (write_transaction m (cast size_t 0) commit_time)
+    (clock_moved m (ptr_data (aof (-> (txn) pointer))) (cast int64_t commit_time)))
+
+  (decl) (func sync_order ((Memory * m)) (out bool))
+  ;; STAMP is in the store from here on, where no commit has said as much: a
+  ;; record of the clock's own, on the disk before what is written after this.
+  ;; False where the disk refused it. Under the streams guard
+  (func clock_keep ((Memory * m) (int64_t stamp)) (out bool)
+    (if (<= stamp (-> m clock_kept)) (return #t))
+    (let ((Pointer p . #'(allocate m TRANSACTIONS_HASHKEY
+                                   (cast int64_t (+ (sizeof size_t) (sizeof time_t)))))
+          (int64_t words [2])
+          (Control control))
+      (set (nth 0 words) 0)
+      (set (nth 1 words) stamp)
+      (stream_put (-> m data_io) (ptr_data (aof p)) (cast (const uint8_t *) words) 16)
+      (control_clear (aof control))
+      (set ($ control offline_state) ROW_INSERTED)
+      (record_begin m (aof p) (aof control))
+      (clock_moved m (ptr_data (aof p)) stamp))
+    (return (sync_order m)))
+
   (func commit_pointer ((Memory * m) (const Pointer * p) (time_t commit_time)) (out void)
     (dba_watch1 m "Commit Pointer" (-> p address))
     (let ((Control control))
@@ -2544,6 +2646,20 @@
   ;; this thread moved a sequence since its last sync (seq_write)
   (thread-local) (var int tl_drawn . 0)
 
+  ;; what IO was given is the kernel's. A stream that keeps bytes of its own
+  ;; (/MEMORY/STORE_IO: FILE) is refused them there, by a full disk, and says so
+  ;; in its state and nowhere else: through 1.2.0 nobody looked, and the sync
+  ;; after it was of a file that had never been told
+  (func stream_flushed ((binarystream * io)) (out bool)
+    (if (not ((-> io good))) ((-> io clear)))
+    (set errno 0)
+    ((-> io flush))
+    (if (not ((-> io good)))
+        (block
+          (if (== errno 0) (set errno EIO))
+          (return #f)))
+    (return #t))
+
   ;; EVERYTHING WRITTEN IS ON THE DISK: what a promise is made with. Data before
   ;; hexmap -- the hexmap is the claim, the data the substance. False where
   ;; either file could not be put there, with errno saying why; through 1.0.12
@@ -2552,8 +2668,8 @@
   ;; again by the hexmap's sync the disk may take what the caller is told it
   ;; refused
   (func sync_disk ((Memory * m)) (out bool)
-    ((-> (-> m hexmap_io) flush))
-    ((-> (-> m data_io) flush))
+    (if (or (not (stream_flushed (-> m hexmap_io))) (not (stream_flushed (-> m data_io))))
+        (return #f))
     (if (or (not ((-> (-> m data_io) sync_to_disk)))
             (not ((-> (-> m hexmap_io) sync_to_disk))))
         (return #f))
@@ -2564,10 +2680,10 @@
   ;; store with a journal keeps that order by itself (1.1.0, StreamIO/
   ;; storejournal.hpp): after a stop it is what it was at one moment, all of it,
   ;; and one commit is one sync where it was three of two files each
-  (func sync_order ((Memory * m)) (out void)
+  (func sync_order ((Memory * m)) (out bool)
     (if (and ((-> (-> m data_io) keeps_order)) ((-> (-> m hexmap_io) keeps_order)))
-        (return))
-    (cast void (sync_disk m)))
+        (return #t))
+    (return (sync_disk m)))
 
   ;; a work outside any transaction is done, which nobody will commit: a TRUNCATE.
   ;; It has made its syncs where the store keeps no order by itself
@@ -2616,7 +2732,10 @@
             (if (== (-> tl_txn id) (cast size_t 0))
                 (set (-> tl_txn id) txn_id_serial))
             (pthread_mutex_unlock (aof live_txn_access)))
-          (transaction_register (-> tl_txn id)))))
+          (transaction_register (-> tl_txn id))
+          ;; whoever waits for its caller waits for it
+          (if (!= (-> tl_txn outer) nil)
+              (cast void (transaction_waits (-> (-> tl_txn outer) id) (-> tl_txn id)))))))
 
   ;; its record in the store, which is what being open means
   (func transaction_record ((Memory * m)) (out void)
@@ -2650,7 +2769,8 @@
           (set (-> tl_txn turn) 0)
           (set (-> tl_txn ctx_head) nil)
           (set (-> tl_txn ctx_tail) nil)
-          (set ($ (-> tl_txn snapshot) since) 0)))
+          (set ($ (-> tl_txn snapshot) since) 0)
+          (set (-> tl_txn outer) nil)))
     (transaction_number)
     (transaction_reset tl_txn)
     (transaction_record m))
@@ -2689,7 +2809,9 @@
   ;; is given back meanwhile, or whoever has the turn could not commit
   (func turn_needed ((Memory * m)) (out void)
     (if (or (== tl_txn nil) (not (-> m initialized))) (return))
-    (if (or (!= (-> tl_txn isolation_level) SERIALIZABLE) (!= (-> tl_txn turn) 0)) (return))
+    (if (or (!= (-> tl_txn isolation_level) SERIALIZABLE)
+            (or (!= (-> tl_txn turn) 0) (turn_is_callers tl_txn)))
+        (return))
     (let ((Streams * held . #'(cast (Streams *) tl_streams_held))
           (bool got . #f))
       (if (!= held nil) ((-> held unlock)))
@@ -2878,7 +3000,7 @@
             (transaction_context_clear t)
             (sync_order m)
             ;; only then is the intention retired
-            (write_transaction m (-> t id) (cast time_t 0))
+            (transaction_spent m commit_time)
             (sync_order m))))
       ;; THE RECORD POINTER IS SPENT WITH THE TRANSACTION -- only the
       ;; read-only path nulled it, so after a writing commit the next
@@ -2937,8 +3059,14 @@
           ;; than this one.
           (if (== staged 1)
               (sync_order m))
-          ;; and the numbers it drew, which a rollback does not give back
-          (cast void (drawn_sync m))))
+          ;; and the numbers it drew, which a rollback does not give back. Where
+          ;; the disk refuses them they go with the next that it takes, and
+          ;; are nobody's refusal any more: a pooled thread's next client,
+          ;; who had drawn none, was told that his commit was refused
+          ;; -- but where it is a body's, on its caller's thread: the caller
+          ;; may have been handed them, and owes the disk for them
+          (cast void (drawn_sync m))
+          (if (== (-> t outer) nil) (set tl_drawn 0))))
       ;; a rolled back transaction is as over as a committed one, and
       ;; retired the same way, after its locks are gone
       (transaction_retire (-> t id))
@@ -3186,6 +3314,9 @@
                 (dba_watch1 m "Break Stale Lock" (-> p address))
                 (rollback_pointer_apply m p)
                 continue))
+          ;; a row its own caller has is given back when this one is over
+          (if (and (-> m initialized) (transaction_calls (-> c transaction_id)))
+              (throw* (MemoryException "the row is in its own caller's hands: a transaction inside a transaction cannot wait for it")))
           ;; two sessions can each hold what the other wants
           (if (and (-> m initialized) (($ waits now) (-> c transaction_id)))
               (throw* (TryAgain "two transactions wait for each other: roll back and try again")))
@@ -4067,15 +4198,15 @@
     ;; a death before the control stands leaves bytes nothing points at, a
     ;; death after it a complete record.
     (payload_put m obj)
-    ;; REAL TIME, AND NO STAMP OF THE VERSION CLOCK (1.0.6), here and in
-    ;; offline_update: nobody judges such a record by its times against
-    ;; another's, and a stamp apiece for every node and key a flush wrote is
-    ;; what pushed the clock ahead of real time, for the commit to wait out
-    ;; (clock_settle)
+    ;; THERE FROM THE BEGINNING OF TIME (1.2.1): a birth of 0, which every
+    ;; read takes for one before it (alive_at). Such a record is of no
+    ;; transaction and nobody's to miss. Through 1.0.5 it took a stamp of the
+    ;; version clock, and a flush pushed that ahead of real time for the
+    ;; commit to wait out; through 1.2.0 it had the machine's time, and was
+    ;; judged by it: see kept_walk
     (let ((Control control))
       (control_clear (aof control))
       (set ($ control offline_state) ROW_INSERTED)
-      (set ($ control create_time) (cast time_t (mvccs_wall_micros)))
       (record_begin m (aof (-> obj pointer)) (aof control)))
     ((-> (-> m data_io) flush))
     ((-> (-> m hexmap_io) flush)))
@@ -4262,7 +4393,9 @@
   (struct InitCtx
     (member Memory * m)
     (member TxnSeen * seen)
-    (member DeadList * spent))
+    (member DeadList * spent)
+    (member int64_t clock)             ;; the record of the last commit, and when that
+    (member int64_t last))             ;;   was: the store's clock (transaction_spent)
 
   (func initialize_txn_cb ((void * c) (Pointer * p)) (out bool)
     (let ((InitCtx * ctx . #'(cast (InitCtx *) c))
@@ -4299,6 +4432,17 @@
           (block
             (cut_mark_add (aof (-> m cut_marks)) TRANSACTIONS_HASHKEY (-> p address))
             (return #t)))
+      ;; the store's clock stays, and is nobody's from here on: what it
+      ;; licensed, where its process was killed, has been carried out. An
+      ;; earlier one goes, and its time with it (clock_moved)
+      (let ((int64_t none . 0))
+        (if (== (-> p address) (-> ctx clock))
+            (block
+              (stream_put (-> m data_io) (ptr_data p) (cast (const uint8_t *) (aof none)) 8)
+              (clock_moved m (ptr_data p) (-> ctx last))
+              (return #t)))
+        (if (> commit_time (cast time_t 0))
+            (stream_put (-> m data_io) (+ (ptr_data p) 8) (cast (const uint8_t *) (aof none)) 8)))
       (let ((DeadList * d . #'(new* DeadList)))
         (set (-> d ptr) (cof p))
         (set (-> d next) (-> ctx spent))
@@ -4439,13 +4583,20 @@
       (set ($ ctx m) m)
       (set ($ ctx seen) nil)
       (set ($ ctx spent) nil)
+      (set ($ ctx clock) -1)
+      (set ($ ctx last) 0)
       (cursor_walk m TRANSACTIONS_HASHKEY nil (cast (void *) (aof ctx)) initialize_txn_cb)
       ;; one an earlier open found, and nobody has mended: which tables it
       ;; meant went with its rows
       (let ((TxnSeen * t . #'($ ctx seen)))
         (while (!= t nil)
           (if (== (cast int64_t (-> t commit_time)) CUT_WRITER) (set (-> m cut) 2))
+          (if (> (cast int64_t (-> t commit_time)) ($ ctx last))
+              (block
+                (set ($ ctx last) (cast int64_t (-> t commit_time)))
+                (set ($ ctx clock) ($ (-> t ptr) address))))
           (set t (-> t next))))
+      (clock_raise ($ ctx last))
 
       ;; walk every page: finish uncommitted records the way their
       ;; transaction's intention says; register every hole -- from the
@@ -4536,7 +4687,11 @@
                                   (TxnSeen * its . nil)
                                   (bool resolved . #f))
                               (while (and (!= t nil) (not resolved))
-                                (if (== (-> t id) ($ control transaction_id))
+                                ;; (0 is no transaction's: a settled control says it,
+                                ;; and so does the record that keeps the clock. A
+                                ;; machine that stopped may have left the lock of one
+                                ;; settled by a rollback, and its row was committed)
+                                (if (and (!= (-> t id) (cast size_t 0)) (== (-> t id) ($ control transaction_id)))
                                     (block
                                       (set its t)
                                       (if (> (-> t commit_time) (cast time_t 0))
@@ -4652,6 +4807,7 @@
     (log_forget_memory m)
     (set (-> m hexmap_io) hexmap_io)
     (set (-> m data_io) data_io)
+    ((-> data_io beside) (cof hexmap_io))
     (set (-> m page_size) page_size)
     (set (-> m hbpp) (/ page_size CHUNK_SIZE))
     (set (-> m page_count) 0)
@@ -4680,6 +4836,8 @@
     (set (-> m tree_shapes) 0)
     (set (-> m chain_frees) 0)
     (set (-> m doomed_at) 0)
+    (set (-> m clock_at) 0)
+    (set (-> m clock_kept) 0)
     (set (-> m cut) 0)
     (set (-> m cut_tables) nil)
     (set (-> m cut_marks) nil)
@@ -5283,7 +5441,8 @@
 
   (struct BTSelCtx
     (member BTreeIndex * idx)
-    (member int found))
+    (member int found)
+    (member Pointer twice))
 
   (func bt_select_cb ((void * c) (Pointer * p)) (out bool)
     (let ((BTSelCtx * sc . #'(cast (BTSelCtx *) c)))
@@ -5291,13 +5450,45 @@
             (BTRecord rec))
         (set ($ rec pointer) (cof p))
         (read_row (-> idx m) (cast (BaseTable *) (aof rec)))
-        (if (== ($ rec catalogue_id) (-> idx catalogue_id))
+        (if (!= ($ rec catalogue_id) (-> idx catalogue_id)) (return #t))
+        (set (-> sc found) (+ (-> sc found) 1))
+        (if (== (-> sc found) 1)
             (block
               (set (-> idx root_address) ($ rec root_address))
-              (set (-> idx record_pointer) (cof p))
-              (set (-> sc found) 1)
-              (return #f)))
+              (set (-> idx record_pointer) (cof p)))
+          (set (-> sc twice) (cof p)))
         (return #t))))
+
+  ;; WHAT THE ENGINE KEEPS FOR ITSELF UNDER KEY -- an index's catalogue row, a
+  ;; sequence's -- WHATEVER THE TIME IS (1.2.1): each record that stands, in the
+  ;; file's order, until CB says that it has what it wanted. A cursor judges by
+  ;; stamps, and theirs were the machine's: with its clock set back since, or
+  ;; for a statement that reads as of a moment before, an index's row was not
+  ;; born yet; the store made a second one beside it, with a tree of its own,
+  ;; and an open after that found the first again, and no row by it. A
+  ;; sequence likewise began anew. Under the caller's exclusive guard
+  (decl) (func records_walk ((Memory * m) (const uint8_t * key) (void * ctx)
+                             (func cb ((void * c) (Pointer * p) (int online) (int offline)) (out void)))
+                (out void))
+  (struct KeptCtx
+    (member void * c)
+    (member func cb ((void * c) (Pointer * p)) (out bool))
+    (member bool on))
+
+  (func kept_record ((void * c) (Pointer * p) (int online) (int offline)) (out void)
+    (let ((KeptCtx * k . #'(cast (KeptCtx *) c)))
+      (cast void online)
+      (if (and (-> k on) (== (bitand offline 12) (cast int ROW_INSERTED)))
+          (set (-> k on) ((-> k cb) (-> k c) p)))))
+
+  (func kept_walk ((Memory * m) (const uint8_t * key) (void * c)
+                   (func cb ((void * c) (Pointer * p)) (out bool)))
+        (out void)
+    (let ((KeptCtx k))
+      (set ($ k c) c)
+      (set ($ k cb) cb)
+      (set ($ k on) #t)
+      (records_walk m key (cast (void *) (aof k)) kept_record)))
 
   ;; answers 1 when the store met this index for the first time -- its
   ;; catalogue row was just created, and a table with rows already in it
@@ -5318,8 +5509,17 @@
       ;; ended inside a page, a link led nowhere, or a row was not there
       (set tl_want_shared 0)
       (letin* ((streams (Streams (-> idx m))))
-        (cursor_walk (-> idx m) INDICES_HASHKEY (aof streams)
-                     (cast (void *) (aof sc)) bt_select_cb)
+        (kept_walk (-> idx m) INDICES_HASHKEY (cast (void *) (aof sc)) bt_select_cb)
+        ;; THE STORE HAS IT TWICE, by a clock set back under an earlier release
+        ;; (kept_walk): the rows are some in the one tree and some in the
+        ;; other. One stays, and it is as if it were met for the first time:
+        ;; whoever attaches it builds it from the rows
+        (while (> ($ sc found) 1)
+          (block
+            (free_pointer (-> idx m) (aof ($ sc twice)))
+            (set ($ sc found) 0)
+            (set fresh 1)
+            (kept_walk (-> idx m) INDICES_HASHKEY (cast (void *) (aof sc)) bt_select_cb)))
         ;; not recording a hit left the original catalogue re-inserting
         ;; its own row on every restart; same rule here
         (if (== ($ sc found) 0)
@@ -6498,6 +6698,133 @@
               (set (nth kept (cof tl_pending)) (nth i (cof tl_pending)))
               (set kept (+ kept 1)))))
       ((-> tl_pending resize) kept)))
+
+  ;; ==================================================================
+  ;; A TRANSACTION INSIDE A TRANSACTION (1.2.1): what TRANSACTION BEGIN ... END
+  ;; of a procedure is. The thread's own is set aside, with everything of it
+  ;; that is the thread's, and the body runs in another on the same thread;
+  ;; what that one did not commit is rolled back as it is left, and the first
+  ;; one goes on where it stood. It sees nothing the other has not committed
+  ;; and waits for none of its rows (lock_settled), and at SERIALIZABLE it runs
+  ;; in the other's turn.
+  ;;
+  ;; THROUGH 1.2.0 THE BODY WAS A THREAD OF ITS OWN, which the compiled object
+  ;; made and waited for. None of what a server binds to a thread was that
+  ;; one's: a SELECT in the body said that it had no connection, and an ECHO
+  ;; ended the server. A RETURN left the body and not the procedure, whose
+  ;; value was lost, and where the body held one and ended without it the
+  ;; server ended too. And the thread's transaction, queue and streams stayed
+  ;; when it was gone. An object compiled before has all of that until it is
+  ;; compiled again.
+  ;; ==================================================================
+  (decl) (func engine_apart_end ((Memory * m) (void * state)) (out void))
+  (decl) (func engine_transaction_end ((Memory * m)) (out void))
+  (struct ApartState
+    (member Transaction * txn)
+    (member size_t live)
+    (member idxpending_t * pending)
+    (member time_t push_at)
+    (member int64_t row_swaps)
+    (member int64_t rows_written)
+    (member int defer_maps)
+    (member int want_shared)
+    (member int skip_held)
+    (member int settle_forks)
+    (member int drawn))
+
+  ;; what was set aside put back, where the other could not be begun
+  (struct ApartGuard
+    (member Memory * m_)
+    (member ApartState * was_)
+    (ctor ((Memory * m) (ApartState * was)) (init (m_ m) (was_ was)))
+    (dtor () (if (!= ($ this was_) nil) (engine_apart_end ($ this m_) (cast (void *) ($ this was_))))))
+
+  ;; what the thread stands in taken off it, into WAS, and the thread as one
+  ;; that has begun nothing
+  (func apart_take ((ApartState * was)) (out void)
+    (set (-> was txn) tl_txn)
+    (set (-> was live) tl_live_txn)
+    (set (-> was pending) tl_pending)
+    (set (-> was push_at) tl_push_at)
+    (set (-> was row_swaps) tl_row_swaps)
+    (set (-> was rows_written) tl_rows_written)
+    (set (-> was defer_maps) tl_defer_maps)
+    (set (-> was want_shared) tl_want_shared)
+    (set (-> was skip_held) tl_skip_held)
+    (set (-> was settle_forks) tl_settle_forks)
+    (set (-> was drawn) tl_drawn)
+    (set tl_txn nil)
+    (set tl_live_txn (cast size_t 0))
+    (set tl_pending nil)
+    (set tl_push_at (cast time_t 0))
+    (set tl_row_swaps -1)
+    (set tl_defer_maps 0)
+    (set tl_want_shared 0)
+    (set tl_skip_held 0)
+    (set tl_settle_forks 0)
+    (set tl_drawn 0))
+
+  ;; and put on it again
+  (func apart_put ((const ApartState * was)) (out void)
+    (set tl_txn (-> was txn))
+    (set tl_live_txn (-> was live))
+    (set tl_pending (-> was pending))
+    (set tl_push_at (-> was push_at))
+    (set tl_row_swaps (-> was row_swaps))
+    (set tl_rows_written (-> was rows_written))
+    (set tl_defer_maps (-> was defer_maps))
+    (set tl_want_shared (-> was want_shared))
+    (set tl_skip_held (-> was skip_held))
+    (set tl_settle_forks (-> was settle_forks))
+    ;; what the other drew and the disk has refused so far is this one's to
+    ;; put there too, or to be refused for
+    (if (!= (-> was drawn) 0) (set tl_drawn 1)))
+
+  (func engine_apart ((Memory * m)) (out void *)
+    (let ((ApartState * was . #'(new* ApartState)))
+      (apart_take was)
+      (letin* ((guard (ApartGuard m was)))
+        (begin_transaction m)
+        (set (-> tl_txn outer) (-> was txn))
+        (if (!= (-> was txn) nil)
+            (cast void (transaction_waits (-> (-> was txn) id) (-> tl_txn id))))
+        (set ($ guard was_) nil))
+      (return (cast (void *) was))))
+
+  ;; (nothing is thrown out of this: it is run as a body is left by what it threw)
+  (func engine_apart_end ((Memory * m) (void * state)) (out void)
+    (let ((ApartState * was . #'(cast (ApartState *) state)))
+      (engine_transaction_end m)
+      (apart_put was)
+      (if (!= tl_txn nil)
+          (cast void (transaction_waits (-> tl_txn id) (cast size_t 0))))
+      (delete* was)))
+
+  ;; this thread's transaction rolled back, and what it stood in let go
+  (func engine_transaction_end ((Memory * m)) (out void)
+    (if (!= tl_txn nil)
+        (block
+          (try (rollback_transaction m) (catch () (cast void 0)))
+          ;; (a rollback that could not be finished: its locks are nobody's
+          ;; from here on, and broken by whoever meets one)
+          (transaction_retire (-> tl_txn id))
+          (transaction_context_clear tl_txn)
+          (turn_give tl_txn)
+          (if (!= ($ (-> tl_txn snapshot) since) 0)
+              (snapshot_list (aof (-> tl_txn snapshot)) 0))
+          (delete* tl_txn)
+          (set tl_txn nil)))
+    (if (!= tl_pending nil) (delete* tl_pending))
+    (set tl_pending nil))
+
+  ;; THE THREAD IS ABOUT TO END: its transaction rolled back, and what the
+  ;; engine kept for it let go, its private streams among them. Whoever makes a
+  ;; thread that has used the store calls this at its end; one that lives as
+  ;; long as the process need not. Through 1.2.0 nothing did it, and a store
+  ;; without a journal lost two descriptors and two mappings with each thread
+  (func engine_thread_end ((Memory * m)) (out void)
+    (engine_transaction_end m)
+    (reader_renew 0))
 
   ;; ---- unmap: one row's entry, never the key's whole chain ----------
   ;;
@@ -9241,18 +9568,24 @@
   ;; is given to the next row of the table, and in a healthy store hundreds of
   ;; live rows name an address some stranger has now. But whoever names a
   ;; version that was freed was born before its place was given away, and so
-  ;; before the stranger (fork_child).
+  ;; before the stranger (fork_child). That rests on stamps that never go back,
+  ;; and since 1.2.1 they do not, whatever the machine's clock does
+  ;; (clock_raise).
   ;;
   ;; THE PROOF IS KEPT. The version where the roads meet is freed by no TRUNCATE
   ;; while two of its rows live; each is made to name it directly, so the
-  ;; versions between can go.
+  ;; versions between can go. WHAT THEY TOLD GOES WITH THEM: which of two rows
+  ;; that one UPDATE has met since was the later one before it. So the version
+  ;; where the roads meet is made to name that row, from then on (1.2.1). It
+  ;; named what it had been made from itself, which is freed before it.
   ;;
   ;; NOTHING IS ENDED BUT ON A WORD. engine_settle_forks(1) has this
   ;; transaction's TRUNCATEs keep, of each fork, the version committed last --
   ;; what the row would be had the second session waited -- and delete the
-  ;; others, as a DELETE of the same transaction: its commit, rollback and
-  ;; standby are a DELETE's. A fork of which another transaction has a version
-  ;; in hand is left for the next time.
+  ;; others, as a DELETE of the same transaction: its commit and rollback are a
+  ;; DELETE's. Nobody but the engine sees them go, though: a consumer that
+  ;; ships what it writes to another store ships none of it. A fork of which
+  ;; another transaction has a version in hand is left for the next time.
   ;;
   ;; ROWS THAT SHARE A UNIQUE KEY are only counted, and by which index. Most
   ;; are two rows and not one: both sessions meant theirs, and which of them
@@ -9286,6 +9619,8 @@
     (member int64_t top)               ;; where the roads meet
     (member int64_t keep)              ;; the version committed last
     (member int64_t count)
+    (member int64_t chain)             ;; the last key it was met under (bulk_chain)
+    (member int whole)                 ;; a version between may still be read
     (member int held))
   (@define (code "truncforks_t std::vector<TruncFork>"))
   (@define (code "truncrows_t std::vector<TruncRow>"))
@@ -9319,6 +9654,9 @@
     (member func remove ((void * c) (Pointer * p)) (out void))   ;; a row's DELETE
     (member int64_t twice)             ;; live rows a UNIQUE key is shared by
     (member int64_t ended)             ;; versions of a fork deleted
+    (member int64_t left)              ;; and not, being in somebody's hands
+    (member int64_t chains)            ;; keys of a UNIQUE index gone through
+    (member int64_t latest)            ;; the latest stamp of a record
     (member truncversions_t versions)
     (member truncforks_t forks)
     (member truncrows_t rows)
@@ -9385,7 +9723,11 @@
       (set ($ v from) (-> c reference_address))
       (set ($ v created) (cast int64_t (-> c create_time)))
       (set ($ v ended) (cast int64_t (-> c modify_time)))
-      (set ($ v held) (? (or (!= (-> c online_state) ROW_NONE) (!= (-> c online_lock) LOCK_NONE)) 1 0))
+      ;; (that this transaction has read it is nothing in the way of its DELETE)
+      (set ($ v held) (? (or (!= (-> c online_state) ROW_NONE)
+                             (and (!= (-> c online_lock) LOCK_NONE)
+                                  (or (== tl_txn nil) (!= (-> c transaction_id) (-> tl_txn id)))))
+                         1 0))
       (set ($ v dead) -1)
       (set ($ v row) -1)
       (set ($ v up) -1)
@@ -9417,16 +9759,26 @@
     (return (? (!= (-> v created) 0) (-> v created) (-> v ended))))
 
   ;; whether C, which names OLD's address, was made from OLD and not from
-  ;; whoever had the place before it: that one was freed after C was born
+  ;; whoever had the place before it: that one was freed after C was born.
+  ;; (No later than when is not asked: a row whose road was shortened was born
+  ;; long after OLD ended)
   (func fork_child ((const TruncVersion * c) (const TruncVersion * old)) (out bool)
     (if (!= (-> old live) 0) (return #f))
     (if (!= (-> old created) 0)
         (return (> (version_birth c) (-> old created))))
     (return (>= (version_birth c) (-> old ended))))
 
+  ;; whether the version at ADDRESS is on the road from A to TOP
+  (func fork_passes ((const TruncVersion * vs) (int64_t a) (int64_t top) (int64_t address)) (out bool)
+    (while (and (>= a 0) (!= a top))
+      (if (== ($ (nth a vs) address) address) (return #t))
+      (set a ($ (nth a vs) up)))
+    (return #f))
+
   ;; the one of two versions of a row that was committed last; where one
-  ;; UPDATE has met both, whose road was the later one before it
-  (func fork_later ((const TruncVersion * vs) (int64_t a) (int64_t b)) (out int64_t)
+  ;; UPDATE has met both, whose road was the later one before it; and where the
+  ;; roads say no more, a TRUNCATE having shortened them, the one that TOP names
+  (func fork_later ((const TruncVersion * vs) (int64_t a) (int64_t b) (int64_t top)) (out int64_t)
     (let ((int64_t x . a) (int64_t y . b))
       (while (and (>= x 0) (and (>= y 0) (!= x y)))
         (let ((int64_t bx . #'(version_birth (aof (nth x vs))))
@@ -9435,6 +9787,8 @@
           (if (< bx by) (return b)))
         (set x ($ (nth x vs) up))
         (set y ($ (nth y vs) up)))
+      (if (fork_passes vs a top ($ (nth top vs) from)) (return a))
+      (if (fork_passes vs b top ($ (nth top vs) from)) (return b))
       (return (? (> a b) a b))))
 
   ;; THE TABLE'S FORKS, from its versions: each live row's road back is walked
@@ -9464,8 +9818,10 @@
                         (if (< ($ (nth other vs) fork) 0)
                             (let ((TruncFork f))
                               (set ($ f top) p)
-                              (set ($ f keep) other)
+                              (set ($ f keep) -1)
                               (set ($ f count) 1)
+                              (set ($ f chain) 0)
+                              (set ($ f whole) 0)
                               (set ($ f held) ($ (nth other vs) held))
                               (set ($ (nth other vs) fork) (cast int (($ (-> t forks) size))))
                               (($ (-> t forks) push_back) f)))
@@ -9474,14 +9830,19 @@
                           (set ($ (nth row vs) fork) at)
                           (set (-> f count) (+ (-> f count) 1))
                           (if (!= ($ (nth row vs) held) 0) (set (-> f held) 1))
-                          (set (-> f keep) (fork_later vs (-> f keep) row))
                           ;; the older of two meetings is where all of them meet
                           (if (< (version_birth (aof (nth p vs)))
                                  (version_birth (aof (nth (-> f top) vs))))
                               (set (-> f top) p)))))))))))
-      (let ((TruncRow * rows . #'(($ (-> t rows) data))))
+      (if (== (($ (-> t forks) size)) 0) (return))
+      (let ((TruncRow * rows . #'(($ (-> t rows) data)))
+            (TruncFork * forks . #'(($ (-> t forks) data))))
         (for ((size_t i . 0)) (< i n) ((++ i))
-          (if (and (>= ($ (nth i vs) fork) 0) (>= ($ (nth i vs) row) 0))
+          (if (< ($ (nth i vs) fork) 0) continue)
+          (let ((TruncFork * f . #'(+ forks ($ (nth i vs) fork))))
+            (set (-> f keep) (? (< (-> f keep) 0) (cast int64_t i)
+                                (fork_later vs (-> f keep) (cast int64_t i) (-> f top)))))
+          (if (>= ($ (nth i vs) row) 0)
               (set ($ (nth ($ (nth i vs) row) rows) fork) ($ (nth i vs) fork)))))))
 
   ;; version V is not among those to be freed
@@ -9493,8 +9854,9 @@
       (if (>= at 0) (set ($ (nth at dead) address) -1))))
 
   ;; NO TRUNCATE FREES THE PROOF. Each of a fork's rows names the version where
-  ;; their roads meet, and that one stays; where somebody may still read one of
-  ;; the versions between, all of them stay as they are
+  ;; their roads meet, that one names the row to keep, and it stays; where
+  ;; somebody may still read one of the versions between, or the one it was made
+  ;; from itself, all of the fork's stay as they are
   (func forks_keep ((Truncation * t)) (out void)
     (let ((TruncVersion * vs . #'(($ (-> t versions) data)))
           (TruncFork * forks . #'(($ (-> t forks) data)))
@@ -9505,22 +9867,35 @@
         (let ((int at . #'($ (nth i vs) fork)))
           (if (< at 0) continue)
           (let ((int64_t top . #'($ (nth at forks) top))
-                (bool free . #t)
                 (int64_t c . #'($ (nth i vs) up)))
             (while (and (>= c 0) (!= c top))
-              (if (< ($ (nth c vs) dead) 0) (set free #f))
-              (set c ($ (nth c vs) up)))
-            (if free
+              (if (< ($ (nth c vs) dead) 0) (set ($ (nth at forks) whole) 1))
+              (set c ($ (nth c vs) up))))))
+      (for ((size_t i . 0)) (< i (($ (-> t forks) size))) ((++ i))
+        (let ((TruncFork * f . #'(+ forks i))
+              (int64_t before . -1))
+          (set before ($ (nth (-> f top) vs) up))
+          (if (and (>= before 0) (< ($ (nth before vs) dead) 0)) (set (-> f whole) 1))
+          (if (and (== (-> f whole) 0)
+                   (!= ($ (nth (-> f top) vs) from) ($ (nth (-> f keep) vs) address)))
+              ;; before the first of the rows forgets its road
+              (let ((int64_t to . #'($ (nth (-> f keep) vs) address)))
+                (stream_put (-> (-> t m) data_io) (+ ($ (nth (-> f top) vs) address) 24)
+                            (cast (const uint8_t *) (aof to)) 8)))))
+      (for ((size_t i . 0)) (< i n) ((++ i))
+        (let ((int at . #'($ (nth i vs) fork)))
+          (if (< at 0) continue)
+          (let ((int64_t top . #'($ (nth at forks) top))
+                (int64_t c . #'($ (nth i vs) up)))
+            (if (== ($ (nth at forks) whole) 0)
                 (if (!= ($ (nth i vs) from) ($ (nth top vs) address))
                     (let ((int64_t to . #'($ (nth top vs) address)))
                       ;; the one field of its control that changes
                       (stream_put (-> (-> t m) data_io) (+ ($ (nth i vs) address) 24)
                                   (cast (const uint8_t *) (aof to)) 8)))
-              (block
-                (set c ($ (nth i vs) up))
-                (while (and (>= c 0) (!= c top))
-                  (fork_spare t c)
-                  (set c ($ (nth c vs) up)))))
+              (while (and (>= c 0) (!= c top))
+                (fork_spare t c)
+                (set c ($ (nth c vs) up))))
             (fork_spare t top))))
       ;; what is left of those to be freed, in their order
       (let ((size_t kept . 0)
@@ -9533,17 +9908,24 @@
         (($ (-> t dead) resize) kept))))
 
   ;; and settles them, where it was asked to: all but the last committed of each
-  ;; deleted, in this thread's transaction
+  ;; deleted, in this thread's transaction. FROM THE LAST ADDRESS TO THE FIRST,
+  ;; which is how a key's entries stand in a tree just built (bulk_chain): the
+  ;; walk that looks for the next one begins where it left the last
   (func forks_settle ((Truncation * t)) (out void)
     (if (or (== tl_settle_forks 0) (== (-> t remove) nil)) (return))
     (let ((size_t n . #'(($ (-> t versions) size)))
           (TruncVersion * vs . #'(($ (-> t versions) data)))
           (TruncFork * forks . #'(($ (-> t forks) data))))
-      (for ((size_t i . 0)) (< i n) ((++ i))
-        (let ((const TruncVersion * v . #'(aof (nth i vs))))
+      (for ((size_t k . n)) (> k 0) ((-- k))
+        (let ((size_t i . #'(- k 1))
+              (const TruncVersion * v . #'(aof (nth i vs))))
           (if (< (-> v fork) 0) continue)
           (let ((const TruncFork * f . #'(aof (nth (-> v fork) forks))))
-            (if (or (!= (-> f held) 0) (== (-> f keep) (cast int64_t i))) continue)
+            (if (== (-> f keep) (cast int64_t i)) continue)
+            (if (!= (-> f held) 0)
+                (block
+                  (set (-> t left) (+ (-> t left) 1))
+                  continue))
             (let ((Pointer p . #'(pointer_at (-> t m) (-> t key) (-> v address)))
                   (int64_t before . tl_rows_written))
               ((-> t remove) (cast (void *) (-> t m)) (aof p))
@@ -9555,6 +9937,7 @@
   (thread-local) (var int64_t tl_found_forks . 0)
   (thread-local) (var int64_t tl_found_versions . 0)
   (thread-local) (var int64_t tl_found_ended . 0)
+  (thread-local) (var int64_t tl_found_left . 0)
   (thread-local) (var int64_t tl_found_shared . 0)
   (thread-local) (var char tl_found_by [160])
 
@@ -9562,6 +9945,7 @@
     (set tl_found_forks 0)
     (set tl_found_versions 0)
     (set tl_found_ended 0)
+    (set tl_found_left 0)
     (set tl_found_shared 0)
     (set (nth 0 tl_found_by) (cast char 0)))
 
@@ -9571,6 +9955,7 @@
       (for ((size_t i . 0)) (< i (($ (-> t forks) size))) ((++ i))
         (set tl_found_versions (+ tl_found_versions ($ (nth i forks) count)))))
     (set tl_found_ended (-> t ended))
+    (set tl_found_left (-> t left))
     (for ((size_t i . 0)) (< i (($ (-> t idxs) size))) ((++ i))
       (let ((const TruncIndex * x . #'(nth i (-> t idxs)))
             (size_t at . #'(strlen tl_found_by)))
@@ -9587,8 +9972,11 @@
           (if (== tl_found_ended (- tl_found_versions tl_found_forks))
               (set n (snprintf text cap "%lld row(s) stood in %lld versions, made by a release before 1.0.9: the one committed last is kept, the %lld other(s) deleted"
                                (cast llong tl_found_forks) (cast llong tl_found_versions) (cast llong tl_found_ended)))
+            (if (> tl_found_left 0)
+                (set n (snprintf text cap "%lld row(s) stand in %lld versions, made by a release before 1.0.9; %lld deleted, and %lld not: another transaction has one of the row's versions in hand, and the next TRUNCATE may do it"
+                                 (cast llong tl_found_forks) (cast llong tl_found_versions) (cast llong tl_found_ended) (cast llong tl_found_left)))
             (set n (snprintf text cap "%lld row(s) stand in %lld versions, made by a release before 1.0.9 for two sessions that updated one row at once; %lld deleted. engine_settle_forks(1) before a TRUNCATE keeps of each the one committed last"
-                             (cast llong tl_found_forks) (cast llong tl_found_versions) (cast llong tl_found_ended)))))
+                             (cast llong tl_found_forks) (cast llong tl_found_versions) (cast llong tl_found_ended))))))
       (if (and (> tl_found_shared 0) (< (cast size_t n) cap))
           (snprintf (+ text n) (- cap (cast size_t n)) "%s%lld row(s) have a UNIQUE key another row has too (%s): change or delete one of each"
                     (? (> n 0) "; " "") (cast llong tl_found_shared) tl_found_by))
@@ -9614,6 +10002,8 @@
       (set ($ r born) (cast int64_t ($ ctl create_time)))
       (set ($ r died) 0)
       (set ($ r fork) -1)
+      (if (> (cast int64_t ($ ctl create_time)) (-> t latest)) (set (-> t latest) (cast int64_t ($ ctl create_time))))
+      (if (> (cast int64_t ($ ctl modify_time)) (-> t latest)) (set (-> t latest) (cast int64_t ($ ctl modify_time))))
       (set ($ r flying) (? (!= ($ ctl online_state) ROW_NONE) 1 0))
       (if (== (-> t reclaim) 1) (trunc_version t p (aof ctl)))
       (if (== ($ r flying) 0)
@@ -9780,6 +10170,7 @@
     (member int64_t most)              ;;   a node's children, at both ends
     (member int64_t unique)
     (member int64_t twice)
+    (member Truncation * t)
     (member const uint8_t * top_key)
     (member const uint8_t * dep_key))
 
@@ -9807,7 +10198,9 @@
   ;; the entries FROM..TO of one key as its value chain: answers its head
   (func bulk_chain ((BulkBuild * b) (int64_t from) (int64_t to) (const uint8_t * key)) (out int64_t)
     (let ((int64_t head . -1)
-          (int64_t live . 0))
+          (int64_t live . 0)
+          (TruncFork * forks . #'(($ (-> (-> b t) forks) data))))
+      (set (-> (-> b t) chains) (+ (-> (-> b t) chains) 1))
       (for ((int64_t i . from)) (< i to) ((++ i))
         (let ((const TruncRow * r . #'(aof (nth (nth (nth i (-> b order)) (-> b names)) (-> b rows))))
               (BTValue v)
@@ -9818,16 +10211,12 @@
           (trunc_control r (aof c))
           (record_put (-> b m) (cast (BaseTable *) (aof v)) (aof c))
           (set head ($ ($ v pointer) address))
-          (if (and (== (-> r flying) 0) (== (-> r died) 0))
-              ;; the versions of one row are one row
-              (let ((int again . 0))
-                (if (>= (-> r fork) 0)
-                    (for ((int64_t j . from)) (< j i) ((++ j))
-                      (let ((const TruncRow * o . #'(aof (nth (nth (nth j (-> b order)) (-> b names)) (-> b rows)))))
-                        (if (and (== (-> o fork) (-> r fork))
-                                 (and (== (-> o flying) 0) (== (-> o died) 0)))
-                            (set again 1)))))
-                (if (== again 0) (set live (+ live 1)))))))
+          (if (and (!= (-> b unique) 0) (and (== (-> r flying) 0) (== (-> r died) 0)))
+              ;; the versions of one row are one row, counted at the first
+              (if (or (< (-> r fork) 0) (!= ($ (nth (-> r fork) forks) chain) (-> (-> b t) chains)))
+                  (block
+                    (if (>= (-> r fork) 0) (set ($ (nth (-> r fork) forks) chain) (-> (-> b t) chains)))
+                    (set live (+ live 1)))))))
       (if (and (!= (-> b unique) 0) (> live 1))
           (set (-> b twice) (+ (-> b twice) (- live 1))))
       (return head)))
@@ -10002,6 +10391,7 @@
         (set ($ b least) (+ (-> idx min_degree) 1))
         (set ($ b most) (+ (-> idx max_degree) 1))
         (set ($ b unique) (-> idx is_unique))
+        (set ($ b t) t)
         (set ($ b twice) 0)
         (set ($ b top_key) (-> idx hash_key))
         (set ($ b dep_key) (-> idx dep_hash_key))
@@ -10024,6 +10414,12 @@
         ;; its place in the moves' list, so that the move allocates nothing
         (index_swap_slot idx))))
 
+  ;; the disk refused what a TRUNCATE wrote, errno saying why. Nothing names it
+  (func trunc_refused () (out void)
+    (let ((char why [256]))
+      (snprintf why 256 "the table cannot be truncated, the disk refused its new indexes (%s)" (strerror errno))
+      (throw* (MemoryException why))))
+
   ;; the whole of it, for a TRUNCATE and for an index met for the first time
   (func trunc_run ((Truncation * t) (func indexes ((void * mm)) (out void))) (out void)
     (let ((Memory * m . #'(-> t m)))
@@ -10041,6 +10437,15 @@
           (set tl_truncating 1)
           (records_walk m (-> t key) (cast (void *) t) trunc_record)
           (set tl_truncating 0)
+          ;; what is given the place of a record freed here is born after
+          ;; everybody who names it (fork_child), a row of an earlier
+          ;; release's and of a clock that was ahead among them
+          (clock_raise (-> t latest))
+          ;; and in the store as well, before a place is free: nothing may be
+          ;; committed after this, and the next process begin from its own
+          ;; clock. (Through 1.2.0 no store said how late it was)
+          (if (not (clock_keep m (-> t latest)))
+              (trunc_refused))
           (forks_find t)
           (let ((size_t n . #'(($ (-> t idxs) size)))
                 (int trees . 0))
@@ -10048,8 +10453,10 @@
               (let ((TruncIndex * x . #'(nth i (-> t idxs))))
                 (trunc_build t x)
                 (if (== (-> x building) 1) (set trees 1))))
-            ;; what was built is on the disk before a root names it
-            (if (> n 0) (sync_order m))
+            ;; what was built is on the disk before a root names it; what the
+            ;; disk refused is named by none
+            (if (and (> n 0) (not (sync_order m)))
+                (trunc_refused))
             ;; NOTHING BELOW ALLOCATES OR THROWS: each index is the old one
             ;; or the new one, and the rows are all there until every one is
             ;; the new
@@ -10120,6 +10527,14 @@
                         (func remap ((void * c) (Pointer * p)) (out void))
                         (func remove ((void * c) (Pointer * p)) (out void))) (out size_t)
     (dba_watch0 m "Truncate")
+    ;; what settling needs of its transaction is asked before the guard is
+    ;; taken, as an INSERT asks it: for a turn that another transaction has,
+    ;; the guard would be given back in the middle, and what was found out
+    ;; about the rows by then would be true no more
+    (if (and (!= tl_settle_forks 0) (!= remove nil))
+        (block
+          (stage_needs_transaction m)
+          (turn_needed m)))
     (let ((Truncation t))
       (set ($ t m) m)
       (set ($ t key) key)
@@ -10128,6 +10543,9 @@
       (set ($ t reclaim) 1)
       (set ($ t twice) 0)
       (set ($ t ended) 0)
+      (set ($ t left) 0)
+      (set ($ t chains) 0)
+      (set ($ t latest) 0)
       (trunc_run (aof t) indexes)
       (return (($ ($ t dead) size)))))
 
@@ -10153,6 +10571,9 @@
       (set ($ t reclaim) 0)
       (set ($ t twice) 0)
       (set ($ t ended) 0)
+      (set ($ t left) 0)
+      (set ($ t chains) 0)
+      (set ($ t latest) 0)
       (trunc_run (aof t) indexes)
       (return ($ t twice))))
 
@@ -10456,8 +10877,7 @@
       ;; has one row
       (set tl_want_shared 0)
       (letin* ((streams (Streams (-> s m))))
-        (cursor_walk (-> s m) (-> s hash_key) (aof streams)
-                     (cast (void *) (aof fc)) seq_fetch_cb)
+        (kept_walk (-> s m) (-> s hash_key) (cast (void *) (aof fc)) seq_fetch_cb)
         (if (== ($ fc found) 0)
             (let ((SeqRow row))
               (set ($ row current) (-> s from))
@@ -10499,9 +10919,9 @@
     (let ((SeqFetchCtx fc))
       (set ($ fc m) (-> s m))
       (set ($ fc found) 0)
+      (set tl_want_shared 0)
       (letin* ((streams (Streams (-> s m))))
-        (cursor_walk (-> s m) (-> s hash_key) (aof streams)
-                     (cast (void *) (aof fc)) seq_fetch_cb)
+        (kept_walk (-> s m) (-> s hash_key) (cast (void *) (aof fc)) seq_fetch_cb)
         (cast void 0))
       (if (== ($ fc found) 0)
           (throw* (SequenceException "sequence has no row: it was never created, or this transaction cannot see it")))
@@ -10514,7 +10934,8 @@
       (offline_update (-> s m) (cast (BaseTable *) row))
       ;; a number that was handed out is not handed out again, though nothing
       ;; was committed since: this thread's next commit or rollback puts it on
-      ;; the disk (drawn_sync), and a clean close where there is none
+      ;; the disk (drawn_sync), and a clean close where there is none. A
+      ;; process killed before either takes it along: the image is its own
       ((-> (-> (-> s m) data_io) keep))
       (set tl_drawn 1)
       (cast void 0)))

@@ -23,6 +23,8 @@ namespace Zigurat
     virtual bool keeps_order() const { return false; }
     // what was written is worth a sync at the close, promised or not
     virtual void keep() { }
+    // the 16 bytes at AT are the last commit's (binarystream::stamp)
+    virtual void stamp(std::streamoff) { }
   };
 
 }

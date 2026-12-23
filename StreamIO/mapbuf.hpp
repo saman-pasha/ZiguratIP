@@ -103,6 +103,12 @@ namespace Zigurat
     // name as its cause
     static std::size_t address_space_limit();
 
+    // the disk's blocks for what FD's file is to hold from FROM to TO, taken
+    // before a byte of it is written, its length untouched: false, errno
+    // saying why, where they are not to be had. A filesystem that cannot say
+    // is believed (1.2.1)
+    static bool take_blocks(int fd, std::streamsize from, std::streamsize to);
+
     mapbuf();
     virtual ~mapbuf();
 
@@ -119,12 +125,16 @@ namespace Zigurat
 
     // the file's current length (a reader's view is refreshed first)
     std::streamsize size();
+    // false for good once a write or a sync was refused (1.2.1): the kernel
+    // forgets what it could not write, and says yes to the next one
     bool sync_to_disk() override;
 
     // A WRITER'S ROOM IS MADE BEFORE ITS WRITES (1.0.3): the mapping widened
     // to cover LENGTH, the file and its length untouched, so a write up to
     // LENGTH after a true answer cannot fail for want of address space, and
-    // a false one changes nothing. False for a reader.
+    // a false one changes nothing. False for a reader. Nor for want of disk
+    // (1.2.1): the blocks are taken here, where through 1.2.0 the write itself
+    // met the full disk, which for a mapping is the end of the process.
     bool make_room(std::streamsize) override;
 
   protected:
@@ -157,6 +167,8 @@ namespace Zigurat
     std::streamsize _size;             // what has been WRITTEN: the length the engine is promised
     std::streamsize _file;             // what the file is on disk, which may be a chunk ahead
     std::streamsize _pos;              // the one position
+    std::streamsize _blocks;           // the file has its blocks up to here (make_room)
+    int _refused;                      // errno of the first write or sync refused, for good
     bool _writable;
   };
 

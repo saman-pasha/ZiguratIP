@@ -4,11 +4,14 @@
 //   update-probe up PORT SECONDS     whether something answers there, in time
 //   update-probe work PORT           every check; 1 if one fails
 //   update-probe turns PORT          those of a server whose level is SERIALIZABLE
+#include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -33,6 +36,14 @@ static std::string next_job (Connector& c, int w) { return answer(c, String(""),
 template <typename... A> static long once (const char* name, const A&... a) { Connector c; c.open("127.0.0.1", port, true, 30); const long r = call(c, name, a...); c.commit(); return r; }
 static std::string name_of (long i) { return "counter " + std::to_string(i); }
 static void crowd (int n, const std::function<void (int)>& f) { std::vector<std::thread> ts; for (int w = 0; w < n; w++) ts.emplace_back(f, w); for (auto& t : ts) t.join(); }
+
+// what Zeytun answers for PATH
+static std::string page (const std::string& path) {
+  const char* at = getenv("HPORT"); std::string got; const int s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a; memset(&a, 0, sizeof a);
+  a.sin_family = AF_INET; a.sin_port = htons((uint16_t)atoi(at ? at : "2190")); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (connect(s, (struct sockaddr*)&a, sizeof a) == 0) { const std::string ask = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"; char b[4096]; ssize_t n = write(s, ask.data(), ask.size()); while (n > 0 && (n = read(s, b, sizeof b)) > 0) got.append(b, (size_t)n); }
+  close(s); return got;
+}
 
 // a server whose configured level is SERIALIZABLE: one transaction at a time,
 // and a client that has committed, or has not begun, is no transaction
@@ -117,7 +128,7 @@ static int work () {
     check("eight clients want thirty names: thirty are had", got, 30); check("     and each is one row's", wrong, 0); check("     and nothing threw", threw, 0);
     check("     and a refused row, its refusal caught, is not in the table", once("updatetest::total"), 34000000 + want); }
 
-  // a transaction inside a procedure's, on a thread of its own: committed whatever the
+  // a transaction inside a procedure's: committed whatever the
   // caller's comes to, or taken back; and what it throws is the caller's to hear
   { Connector c; c.open("127.0.0.1", port, true, 30); call(c, "updatetest::apart", 9001L, std::string("apart one"), 1L); c.rollback();
     check("TRANSACTION BEGIN: its row stands, the caller's transaction rolled back", once("updatetest::by_name", std::string("apart one")), 1);
@@ -126,6 +137,20 @@ static int work () {
     once("updatetest::put", 9003L, std::string("apart two"), 88L); check("     nor keeps its key", once("updatetest::by_name", std::string("apart two")), 1);
     std::string said = "nothing"; try { call(c, "updatetest::apart", 9004L, std::string("apart one"), 1L); } catch (const std::exception& e) { said = e.what(); }
     check("     one that throws throws here", said.find("duplicate") != std::string::npos || said.find("unique") != std::string::npos || said.find("Unique") != std::string::npos, 1); if (said == "nothing") std::cout << "     it said " << said << std::endl; }
+
+  // what is asked, answered and left inside it is the procedure's
+  { Connector c; c.open("127.0.0.1", port, true, 30); check("TRANSACTION BEGIN: a SELECT in it, and the way past a RETURN", call(c, "updatetest::apart_unless", 9101L, std::string("unless one"), 0L), 9101);
+    check("     a RETURN in it is the procedure's", call(c, "updatetest::apart_unless", 9102L, std::string("unless one"), 0L), 1001); c.commit();
+    std::string said = "nothing"; const auto t0 = std::chrono::steady_clock::now(); try { call(c, "updatetest::apart_unless", 9103L, std::string("unless two"), 1L); } catch (const std::exception& e) { said = e.what(); }
+    check("     it wants its caller's key: told so, and at once", said.find("its own caller's hands") != std::string::npos && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3), 1); if (said.find("caller") == std::string::npos) std::cout << "     it said: " << said << std::endl; }
+  { Connector c; c.open("127.0.0.1", port, true, 60); check("     two thousand of them in a loop, which a BREAK in the last ends", call(c, "updatetest::apart_often", 20000L, 2000L), 2000); c.rollback();
+    check("     that one leaves nothing, the others stand", once("updatetest::by_name", std::string("often 2000")) * 10 + once("updatetest::by_name", std::string("often 1999")), 1); }
+  { const std::string one = page("/updatetest_page.zt"), two = page("/updatetest_page.zt");
+    check("     in a page, an ECHO in it is the page's", one.find("<p>before</p><p>inside</p><p>after</p>") != std::string::npos, 1); check("     and a RETURN ends the page", two.find("<p>before</p><p>again</p>") != std::string::npos && two.find("after") == std::string::npos, 1);
+    if (one.find("inside") == std::string::npos) std::cout << "     it answered: " << one.substr(0, 300) << std::endl; }
+
+  // a NULL is nothing to a TRUNCATE, and an empty text is not one
+  check("a table that holds NULLs, truncated: five with one, five with an empty text", once("updatetest::nulls"), 505);
 
   // and a table that has been through all this has nothing an older release would have
   // left in it: truncated by one who asks for that to be settled, it is what it was

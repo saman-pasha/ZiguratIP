@@ -16,12 +16,22 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
 #include <string>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -669,8 +679,117 @@ static void turns () {
   check("12. the rows are there", rows + index, 2 + 5 + 4 + 60); check("12. the counter was missed by none", counted, 1 + 1 + 60);
 }
 
+// ---- 13. a transaction inside a transaction, on one thread: TRANSACTION BEGIN ... END ----
+struct Inside { void* was; Inside () : was(engine_apart(g_m)) { } ~Inside () { engine_apart_end(g_m, was); } };
+static double now_s () { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+static long sees (int64_t uid) { Stmt s; s.uid = uid; s.read = true; run(s, BY_U); return s.calls; }
+static bool inside_cb (void* u, Pointer* p) {
+  Row r; r.pointer = *p; read_row(g_m, &r); if (r.tag != 5) return true; (*(long*)u)++;
+  { Inside t; insert(900, 1000 + r.uid, 9, 0); commit_transaction(g_m); insert(900, 3000 + r.uid, 9, 0); }
+  Row n = r; n.pointer = pointer_null(); n.val = r.val + 1; online_update(g_m, ROW_KEY, &r, &n); return true;
+}
+static long fds () { long n = 0; if (DIR* d = opendir("/proc/self/fd")) { while (readdir(d)) n++; closedir(d); } return n; }
+static void inside () {
+  fresh(); long bad = 0, threw = 0; double t;
+  begin_transaction(g_m); insert(1, 1, 5, 0); const int64_t wrote = engine_rows_written();
+  { Inside in; check("13. it does not see what its caller has not committed", sees(1), 0); insert(1, 2, 5, 0); check("     and sees its own", sees(2), 1); commit_transaction(g_m); insert(1, 3, 5, 0); }
+  check("13. its caller sees its own still, and what the other committed", sees(1) * 100 + sees(2) * 10 + sees(3), 110); check("     and has written what it had written", (long)(engine_rows_written() - wrote), 0);
+  rollback_transaction(g_m); other([&] { check("     rolled back, the other's stands", sees(1) * 100 + sees(2) * 10 + sees(3), 10); });
+  // what it threw goes on where it stood, and its row with it
+  begin_transaction(g_m); try { Inside in; insert(1, 4, 5, 0); throw std::runtime_error("out"); } catch (const std::runtime_error&) { threw++; } insert(1, 4, 5, 1); commit_transaction(g_m); check("13. left by what it threw, its key is free", threw * 10 + sees(4), 11);
+  // its caller's row, and its caller's key: told at once
+  begin_transaction(g_m); { Stmt s; s.uid = 2; s.add = 7; run(s, BY_U); } insert(1, 5, 5, 0); t = now_s(); std::string said, saidk;
+  { Inside in; try { Stmt s; s.uid = 2; s.add = 1; run(s, BY_U); } catch (const std::exception& e) { said = e.what(); } }
+  { Inside in; try { insert(1, 5, 5, 0); } catch (const std::exception& e) { saidk = e.what(); } }
+  check("13. it wants its caller's row, and its caller's key: told so", said.find("its own caller's hands") != std::string::npos && saidk.find("its own caller's hands") != std::string::npos, 1); check("     at once", now_s() - t < 1, 1);
+  commit_transaction(g_m); other([&] { Stmt s; s.uid = 2; s.read = true; run(s, BY_U); check("     and its caller goes on", s.sum * 10 + sees(5), 71); });
+  // in the middle of its caller's statement
+  long met = 0, sum = 0; begin_transaction(g_m); if (attempt([&] { engine_cursor(g_m, ROW_KEY, &met, inside_cb); })) threw += 100; commit_transaction(g_m);
+  other([&] { for (auto& r : table(&bad)) if (r.second.tag == 5) sum += r.second.val; else if (r.second.tag == 9) sum += 1000; }); check("13. in each row of a statement: every row met once, written once", met * 100000 + sum, 300000 + 3000 + 7 + 1 + 3); check("     (nothing was thrown)", threw, 1);
+  // three deep, and very often: whoever waits for the outermost's row waits still
+  begin_transaction(g_m); { Stmt s; s.uid = 4; s.add = 10; run(s, BY_U); }
+  for (int i = 0; i < 1500; i++) { Inside a; if (i % 3 == 0) insert(2, 5000 + i, 6, 0); { Inside b; if (i % 50 == 0) { insert(2, 7000 + i, 6, 0); commit_transaction(g_m); } } if (i % 2) commit_transaction(g_m); }
+  std::atomic<bool> through{ false }; std::thread w([&] { begin_transaction(g_m); Stmt s; s.uid = 4; s.add = 100; run(s, BY_U); through = true; commit_transaction(g_m); }); usleep(100000); const bool early = through; commit_transaction(g_m); w.join();
+  other([&] { Stmt s; s.uid = 4; s.read = true; run(s, BY_U); check("13. after 3 000 more its row is still its own", early * 1000 + s.sum, 112); long rows = 0; for (auto& r : table(&bad)) rows += r.second.tag == 6; check("     and each stands that was committed", rows, 250 + 30); });
+  // a circle by way of another session, which waits for the caller
+  begin_transaction(g_m); { Stmt s; s.uid = 4; s.add = 1; run(s, BY_U); } Baton b; int its = 9;
+  std::thread x([&] { begin_transaction(g_m); if (attempt([&] { Stmt s; s.uid = 5; s.add = 1; run(s, BY_U); b.to(1); Stmt u; u.uid = 4; u.add = 1; run(u, BY_U); })) threw += 10000; commit_transaction(g_m); });
+  b.wait(1); usleep(100000); t = now_s(); { Inside in; its = attempt([&] { Stmt s; s.uid = 5; s.add = 1; run(s, BY_U); }); } const double took = now_s() - t; commit_transaction(g_m); x.join();
+  check("13. a circle that goes through its caller is told", its, 1); check("     at once, and the other goes on", took < 1 && threw < 10000, 1);
+  // the levels: a snapshot is what it was, and a turn is its caller's
+  begin_transaction(g_m); engine_set_isolation(SNAPSHOT); { auto all = [] { Stmt s; s.read = true; run(s, SCAN); return s.sum; }; const long had = all(); { Inside in; insert(1, 60, 5, 1000); commit_transaction(g_m); } const long has = all(); check("13. its caller's SNAPSHOT reads what it read", has - had, 0); } commit_transaction(g_m);
+  globals_set_default_isolation_level(SERIALIZABLE); t = now_s(); threw = 0;
+  std::thread([&] { begin_transaction(g_m); if (attempt([&] { insert(1, 61, 5, 0); Inside in; sees(1); insert(1, 62, 5, 0); { Inside deeper; insert(1, 63, 5, 0); commit_transaction(g_m); } commit_transaction(g_m); })) threw++; commit_transaction(g_m); engine_thread_end(g_m); }).join();
+  std::thread([&] { begin_transaction(g_m); if (attempt([&] { met = sees(61) * 100 + sees(62) * 10 + sees(63); })) threw++; commit_transaction(g_m); engine_thread_end(g_m); }).join(); globals_set_default_isolation_level(READ_COMMITTED);
+  check("13. at SERIALIZABLE it runs in its caller's turn", met * 10 + threw, 1110); check("     and waits for none, nor leaves it taken", now_s() - t < 2, 1); check("13. every index with its table", bad, 0);
+  // a thread that ends lets go of what the engine keeps for it
+  auto many = [] (int n) { for (int i = 0; i < n; i++) std::thread([&] { begin_transaction(g_m); sees(2); if (i % 2) insert(3, 99000, 7, 0); engine_thread_end(g_m); }).join(); };
+  many(3); const long some = fds(); many(200); check("13. 200 threads that ended: descriptors they left", fds() - some, 0); other([&] { check("     and rows", sees(99000), 0); });
+}
+
+// ---- 14. a full disk ------------------------------------------------------------------------
+// The room for a page is taken before the page is written: a row that has none is refused,
+// and what is there may be committed. And where a file's writes are refused after all, by a
+// filesystem that takes no room ahead, no commit of that process says yes again: through
+// 1.2.0 the refusal was cleared by the next seek, and with room again by the COMMIT it stood
+static std::atomic<bool> NO_ROOM{ false };       // a write past the data file's end is refused, and nobody said so before
+static std::atomic<bool> NO_DISK{ false };       // and every sync there is
+static std::atomic<long> REFUSE_AT{ 0 };         // the data file's Nth write from here is
+static bool the_data (int fd, struct stat* st) { struct stat d; return !fstat(fd, st) && !stat(DAT.c_str(), &d) && d.st_ino == st->st_ino && d.st_dev == st->st_dev; }
+extern "C" ssize_t pwrite (int fd, const void* s, size_t n, off_t at) {
+  static auto to = (ssize_t (*) (int, const void*, size_t, off_t))dlsym(RTLD_NEXT, "pwrite");
+  struct stat st; if (REFUSE_AT > 0 && the_data(fd, &st) && --REFUSE_AT == 0) { errno = EIO; return -1; }
+  if (NO_ROOM && the_data(fd, &st) && at + (off_t)n > st.st_size) { errno = ENOSPC; return -1; }
+  return to(fd, s, n, at);
+}
+extern "C" int fsync (int fd) { static auto to = (int (*) (int))dlsym(RTLD_NEXT, "fsync"); if (NO_DISK) { errno = EIO; return -1; } return to(fd); }
+extern "C" int fallocate (int fd, int how, off_t at, off_t n) {
+  static auto to = (int (*) (int, int, off_t, off_t))dlsym(RTLD_NEXT, "fallocate");
+  if (NO_ROOM) { errno = EOPNOTSUPP; return -1; } return to(fd, how, at, n);
+}
+static void most (rlim_t n) { struct rlimit l; getrlimit(RLIMIT_FSIZE, &l); l.rlim_cur = n; setrlimit(RLIMIT_FSIZE, &l); }
+static int in_a_child (int (*f) ()) { fflush(stdout); const pid_t p = fork(); if (p == 0) { int e = 99; signal(SIGXFSZ, SIG_IGN); std::thread([&] { try { e = f(); } catch (const std::exception& x) { printf("     threw: %s\n", x.what()); } }).join(); fflush(stdout); _exit(e); } int st; waitpid(p, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : 255; }
+static void again () {                           // the store as the last process left it
+  g_m = engine_memory_new(); memory_open(g_m, test_stream(HEX, std::ios::in | std::ios::out), test_stream(DAT, std::ios::in | std::ios::out), 8192); memory_reader_paths(g_m, HEX.c_str(), DAT.c_str()); globals_set_memory(g_m); begin_transaction(g_m);
+  attach(&G, "UG", KEYS[0], 640001, 0, 1, nullptr); attach(&U, "UU", KEYS[1], 640002, 1, 1, nullptr); attach(&C, "UC", KEYS[2], 640003, 0, 2, KEYS[3]); attach(&V, "UV", KEYS[4], 640004, 1, 2, KEYS[5]); commit_transaction(g_m);
+  if (memory_cut(g_m)) { if (table_cut(g_m, ROW_KEY)) rebuild_indexes(g_m, ROW_KEY, name_indexes, remap); memory_mended(g_m); }
+}
+static void put_some (int from, int n) { for (int i = 0; i < n; i++) insert(4, from + i, 8, 0); }
+static int whole (size_t rows) { long bad = 0; const size_t n = table(&bad).size(); if (n != rows || bad) printf("     %zu rows, not %zu, and %ld indexes that do not agree\n", n, rows, bad); return n != rows || bad; }
+static void full () {
+  if (journalled()) { printf("ok   14. (a store with a journal: journal-check.cpp)\n"); return; }
+  // a file by itself, refused in the middle of a piece, and there is room again
+  check("14. a file whose write was refused stands as it did then, and says so ever after", in_a_child([] {
+    const std::string path = DAT + ".x"; Zigurat::filestream f(path, std::ios::in | std::ios::out | std::ios::trunc); f.write(std::string(6000, 'a').data(), 6000); f.flush(); most(8192); f.seekp(4096); f.write(std::string(8000, 'b').data(), 8000); f.flush(); const bool told = !f.good();
+    most(RLIM_INFINITY); f.clear(); f.seekp(0); f.write("c", 1); f.flush(); f.clear(); f.seekp(1); f.write("d", 1); const bool synced = f.sync_to_disk(); f.close(); std::ifstream i(path, std::ios::binary); const std::string is((std::istreambuf_iterator<char>(i)), std::istreambuf_iterator<char>()); unlink(path.c_str());
+    return !told ? 1 : synced ? 2 : is != std::string(4096, 'a') + std::string(4096, 'b') ? 3 : 0; }), 0);
+  check("14. a row there is no room for is refused, and what is there is committed", in_a_child([] {
+    fresh(); begin_transaction(g_m); put_some(9000, 50); commit_transaction(g_m); struct stat st; stat(DAT.c_str(), &st); most((rlim_t)st.st_size + 3 * 8192); begin_transaction(g_m); long in = 0; try { for (; in < 4000; in++) insert(4, 9100 + in, 8, 0); } catch (const std::exception&) { }
+    if (in == 0 || in >= 4000) return 1; commit_transaction(g_m); begin_transaction(g_m); try { put_some(20000, 400); return 2; } catch (const std::exception&) { rollback_transaction(g_m); } most(RLIM_INFINITY); begin_transaction(g_m); put_some(20000, 400); commit_transaction(g_m); return whole((size_t)(450 + in)); }), 0);
+  if (mapped_store()) return;                    // (a mapped file is longer than its writes, and its end is no write)
+  check("14. a write refused, and room again by the COMMIT: it is refused, and every one after it", in_a_child([] {
+    fresh(); begin_transaction(g_m); put_some(9000, 50); commit_transaction(g_m); NO_ROOM = true; begin_transaction(g_m); try { put_some(9100, 400); } catch (const std::exception&) { } NO_ROOM = false;
+    std::string said; try { commit_transaction(g_m); return 1; } catch (const std::exception& e) { said = e.what(); rollback_transaction(g_m); } if (said.find("could not be put on the disk") == std::string::npos) return 2;
+    begin_transaction(g_m); try { put_some(20000, 1); commit_transaction(g_m); return 3; } catch (const std::exception&) { rollback_transaction(g_m); } return 0; }), 0);
+  check("     and the next process has what was committed", in_a_child([] { again(); if (int e = whole(50)) return e; begin_transaction(g_m); put_some(9100, 400); commit_transaction(g_m); return whole(450); }), 0);
+  // the data file's Nth write, in the middle of a tree's split maybe: the hexmap stops there too,
+  // or the rows' locks were taken off it and nothing said that a tree was cut
+  static long nth = 0; static size_t had = 0; long wrongs = 0, met = 0;
+  for (size_t many : { 30, 53 }) for (had = many, nth = 1; nth <= 60; nth++) {
+    const int e = in_a_child([] { setenv("MVCCS_LOG_INDEX", "0", 1); setenv("MVCCS_DEFER_INDEX", "0", 1); fresh(); begin_transaction(g_m); put_some(9000, (int)had); commit_transaction(g_m);
+      bool threw = false; begin_transaction(g_m); REFUSE_AT = nth; try { put_some(9100, 2); } catch (const std::exception&) { threw = true; } const bool was = REFUSE_AT <= 0; REFUSE_AT = 0;
+      try { if (!threw) { commit_transaction(g_m); if (was) return 1; } } catch (const std::exception&) { threw = true; } if (threw) rollback_transaction(g_m); return was ? 2 : 0; });
+    if (e == 0) break;
+    met++; wrongs += e != 2 || in_a_child([] { again(); return whole(had); }) != 0; }
+  check("14. refused at one write and another of an INSERT: the next process has it whole", wrongs, 0); check("     (writes there were)", met > 60, 1);
+  check("14. a TRUNCATE the disk refuses says so", in_a_child([] {
+    fresh(); begin_transaction(g_m); put_some(9000, 50); commit_transaction(g_m); begin_transaction(g_m); for (int i = 0; i < 30; i++) { Stmt s; s.uid = 9000 + i; s.del = true; run(s, BY_U); } commit_transaction(g_m);
+    NO_DISK = true; begin_transaction(g_m); try { truncate_table(g_m, ROW_KEY, name_indexes, remap); return 1; } catch (const std::exception& e) { rollback_transaction(g_m); return strstr(e.what(), "cannot be truncated") ? 0 : 2; } }), 0);
+  check("     and the next process has the rows that are left", in_a_child([] { again(); return whole(20); }), 0);
+}
+
 struct Section { const char* name; void (*run) (); };
-static const Section SECTIONS[] = { { "pairs", pairs }, { "lost", lost }, { "chains", chains }, { "counters", counters }, { "twins", twins }, { "refused", refused }, { "begun-inside", begun_inside }, { "readers", readers }, { "outside", outside }, { "circles", circles }, { "queue", queue }, { "turns", turns } };
+static const Section SECTIONS[] = { { "pairs", pairs }, { "lost", lost }, { "chains", chains }, { "counters", counters }, { "twins", twins }, { "refused", refused }, { "begun-inside", begun_inside }, { "readers", readers }, { "outside", outside }, { "circles", circles }, { "queue", queue }, { "turns", turns }, { "inside", inside }, { "full", full } };
 static const size_t N = sizeof SECTIONS / sizeof *SECTIONS;
 
 int main (int argc, char** argv) {

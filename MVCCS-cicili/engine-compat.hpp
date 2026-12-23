@@ -68,8 +68,6 @@
 #include "textstream.hpp"
 #include <iostream>
 #include <utility>
-#include <exception>   // TRANSACTION BEGIN's body is a thread of its own, and what it
-#include <thread>      // throws is carried out of it: neither was included before 1.1.0
 
 // the engine's key rules, exported -- see engine.cicili beside them
 int64_t engine_text_key  (const char * s, size_t n);
@@ -458,6 +456,17 @@ namespace Globals {
   __attribute__((visibility("hidden")))
   inline Zigurat::textstream * echo_stream ()   { return ::globals_echo_stream(); }
 }
+
+// TRANSACTION BEGIN ... END: what the block does is a transaction of its own, for as
+// long as this stands (engine_apart). Left by its end, a RETURN of the procedure, a
+// BREAK or an exception, what it did not commit is rolled back
+struct EngineApart {
+  void * was;
+  EngineApart () : was(engine_apart(::globals_memory())) { }
+  ~EngineApart () { engine_apart_end(::globals_memory(), this->was); }
+  EngineApart (const EngineApart&) = delete;
+  EngineApart& operator= (const EngineApart&) = delete;
+};
 
 // ---- sequences -------------------------------------------------------
 // -- verbatim from engine.cpp (checked by build.sh) --------------------

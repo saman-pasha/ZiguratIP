@@ -343,31 +343,25 @@ and loudly if that is none.
 
 ## What this is not
 
-**It is TLS 1.2, but only with RSA key exchange.** The handshake is verified
-against OpenSSL: `openssl s_client -tls1_2 -cipher AES256-SHA256` completes a
-mutually authenticated connection and reports `Verify return code: 0 (ok)`. What
-is missing is everything modern: no elliptic curve key exchange, no AEAD suites,
-no session resumption, no renegotiation. Browsers dropped static RSA key
-exchange years ago, so turning on `HTTP/TLS_MODE` secures Zeytun for
-OpenSSL-based clients and makes it unreachable from an ordinary browser. If you
-need a browser to reach Zeytun over HTTPS, put a reverse proxy in front of it
-and leave `TLS_MODE` off.
+**The transport is OpenSSL's, and the authority is not.** A connection is TLS 1.2
+or 1.3 with ECDHE and an authenticated cipher; static RSA key exchange, which this
+server used to speak and no browser does, is refused. Where a client is turned away
+by its subject -- `TLS_CLIENT_AUTH: REQUIRED` with `PERMISSIONS_MODE` on -- the
+connection is held to 1.2: under 1.3 a client believes itself connected before its
+certificate has been looked at, and hears the refusal afterwards.
 
-To connect with OpenSSL, note that its default security level rejects these
-suites; `@SECLEVEL=0` is needed to try them:
+To connect with OpenSSL:
 
 ```bash
-openssl s_client -connect localhost:2160 -tls1_2 -cipher 'AES256-SHA256@SECLEVEL=0' -cert client.pem -key client-key.pem -CAfile authority.pem
+openssl s_client -connect localhost:2160 -cert client.pem -key client-key.pem -CAfile authority.pem
 ```
 
 Its `-cert` and `-key` want PEM, which `openssl x509` and `openssl pkey` convert
 the `ca` tool's DER output into.
 
-**It has had no adversarial review.** The cryptography underneath is ZiguratIP's
-own — its RSA, AES, SHA and PRF, not a vetted library. Timing behaviour has not
-been analysed, and the MAC comparison is not constant time. Treat it as a
-measure for a closed network among machines you control, not as transport
-security against a capable attacker on the path.
+**The authority has had no adversarial review.** The RSA, the AES and the DER that
+`ca` makes keys and certificates with are ZiguratIP's own, not a vetted library, and
+their timing has not been analysed. Run `ca` on a machine you control.
 
 **Private keys are stored under AES-ECB.** `ca` encrypts a pass-phrased private
 key with the cipher in electronic codebook mode, which reveals repeated blocks.

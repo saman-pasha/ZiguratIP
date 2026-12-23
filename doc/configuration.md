@@ -106,15 +106,20 @@ at, a store would be rewritten, not read.
 ## MEMORY/STORE_IO
 
 `MAP` (the default) maps the store's two files into memory; `FILE` reads and writes them
-through a buffer, slower, with no journal.
+through a buffer, slower, with no journal. Under `FILE`, or `MAP` with `JOURNAL: FALSE`, a
+write or a sync that the disk has refused is one for good: no commit says yes from then on,
+and the next start has the store as a killed server leaves it. A full disk is met before it
+comes to that, as a row there is no room for.
 
 ## MEMORY/JOURNAL
 
 `TRUE` (the default with `STORE_IO: MAP`): a commit is written to `data/journal` and synced
 there, and the store's files are written from memory when 64 MB have gathered. The next
 start writes what the journal holds into them, whether the server was killed or its machine
-stopped, and has the store as it was at the last commit. The journal is part of the store:
-copy `data/` whole, with the server stopped.
+stopped, and has the store as it was at the last commit. On macOS a sync puts the writes in
+order and does not wait for the drive: a Mac that loses its power has a whole store, and may
+have lost the last commits before the cut. The journal is part of the store: copy `data/`
+whole, with the server stopped.
 
 `FALSE` writes the files in place, as before 1.1.0. A machine that stops may then leave an
 index in pieces, which `TRUNCATE` puts right. A journal that is there is written into the
@@ -122,9 +127,11 @@ files first, so one start with `FALSE` is also the way back to a release before 
 refuses a store whose journal is not empty.
 
 `data/byteorder.bin` says `JOURNAL` while the journal holds what the files do not have. A
-store is refused where the three do not go together, and the message says what to do: the
-journal is gone, one of the files is gone, or the files were put back from a backup beside a
-journal that is not theirs (remove the journal then). Without the memory for an image of the
+store is refused where the files do not go together, and the message says what to do: the
+journal is gone; one of `hexmap` and `data` is gone while the other has bytes; or the files
+are not of the moment the journal goes on from, as a backup's are that was put back beside a
+journal of later (put its own journal back too, or remove the journal if the backup was made
+of a server that had stopped cleanly). Without the memory for an image of the
 files -- the kernel counts every page that may be written, `vm.overcommit_memory` 2 -- the
 store is opened as with `FALSE`, and a warning on the server's stderr says so.
 
@@ -235,10 +242,14 @@ Enables pipelining.
 
 ## HTTP/TLS_MODE
 
-The same as SERVER/TLS_MODE, for Zeytun. Note that this is TLS 1.2 with static
-RSA key exchange only, which browsers no longer accept: turning it on secures
-Zeytun for OpenSSL-based clients and makes it unreachable from a browser. Put a
-reverse proxy in front and leave this off if a browser has to reach it.
+The same as SERVER/TLS_MODE, for Zeytun: OpenSSL's TLS 1.2 and 1.3, ECDHE and
+authenticated ciphers only, static RSA refused, so a browser can speak it. HTTPS is
+answered on HTTP/PORT; nothing listens on 443 unless that is the port.
+
+## HTTP/TLS_CLIENT_AUTH
+
+Whether a visitor must present a certificate: `REQUIRED` (the default), `OPTIONAL` or
+`NONE`. A browser has none to present, so a port meant for browsers wants `NONE`.
 
 ## HTTP/MAX_URL_LENGTH
 
@@ -250,7 +261,8 @@ Limits the maximum of characters allowed in headers sent by client. Default is 1
 
 ## HTTP/MAX_CONTENT_LENGTH
 
-Limits the maximum of characters allowed in data sent by client. Default is 2,000,000,000.
+Limits the maximum of characters allowed in data sent by client. Default is 8,388,608 (8 MB):
+a whole body is held in memory, once for each worker that is reading one.
 
 ## HTTP/MIME_FILE
 

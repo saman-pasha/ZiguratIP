@@ -29,8 +29,9 @@ A Parsi source is compiled to C++, then to a shared object, and loaded into the
 running server. A page is a compiled object that writes a response; a procedure
 is one a client can call. There is one database underneath both ports.
 
-The only third-party code is the vendored `zlib`. Everything else — the storage
-engine, the compiler, the HTTP layer, the RSA and AES and SHA — is in the tree.
+TLS, the hashes and the ciphers, and the reading of certificates are OpenSSL's, and
+`zlib` is in the tree. Everything else — the storage engine, the compiler, the HTTP
+layer — is this repository's own.
 
 ## 2. Building
 
@@ -74,7 +75,7 @@ make -C Test && Test/run-e2e.sh
 
 That starts a server, runs every suite against it including the live Connector
 round trip and a keep-alive check, and stops it again. Expect
-`257 cases, 1111 checks, result: PASS`.
+`234 cases`, and `result: PASS`.
 
 Once the demo is compiled — step 5 below — two more scripts run.
 `Test/run-permissions-e2e.sh` adds the certificate side: it issues several
@@ -101,7 +102,7 @@ home/lib      the shared libraries
 home/include  headers, for compiling Parsi objects and your own C++ clients
 home/etc      configuration, and etc/cert for certificates
 home/http     what Zeytun serves
-home/data     the page store: hexmap and data
+home/data     the page store: hexmap, data, journal, and what they are written in
 home/ld       compiled Parsi objects
 home/catalog  what the store knows about them
 home/tmp      generated C++ on its way to being an object
@@ -354,13 +355,13 @@ permission for everything it requires.
 
 ## 8. Putting Zeytun behind nginx or Apache
 
-Zeytun's own TLS is TLS 1.2 with **static RSA key exchange only**. Browsers
-dropped that years ago, so `HTTP/TLS_MODE: TRUE` is reachable from
-OpenSSL-based clients and **not from a browser**.
+Zeytun can serve a browser by itself: `HTTP/TLS_MODE: TRUE` is TLS 1.2 and 1.3 with
+ephemeral keys, and `HTTP/TLS_CLIENT_AUTH: NONE` asks the visitor for no certificate
+([configuration.md](configuration.md)). A proxy in front is a choice: for one public
+address over several services, for certificates that renew themselves, for a cache.
 
-For a browser, leave `HTTP/TLS_MODE: FALSE`, bind Zeytun to the loopback, and
-let a proxy in front of it terminate real HTTPS. The proxy speaks modern TLS to
-the browser and plain HTTP to Zeytun over localhost.
+With one, leave `HTTP/TLS_MODE: FALSE`, bind Zeytun to the loopback, and let the proxy
+terminate HTTPS. It speaks TLS to the browser and plain HTTP to Zeytun over localhost.
 
 ```
 browser ──HTTPS(TLS 1.3)──▶ nginx / Apache ──HTTP──▶ Zeytun 127.0.0.1:2190
@@ -431,10 +432,9 @@ apachectl configtest && apachectl graceful
 can still reach port 2190 directly. Use a firewall rule, or run the server on a
 host where only the proxy can see that port.
 
-**Raise `HTTP/POOL_SIZE`.** A proxy keeps its connections to the backend open
-and reuses them, and Zeytun holds a worker thread for each live connection. With
-the default of five, a busy proxy will exhaust the pool. Set it comfortably
-above the proxy's own backend connection limit.
+**Mind `HTTP/POOL_SIZE`.** A proxy keeps its connections to the backend open
+and reuses them, and Zeytun holds a worker thread for each live connection. The
+default is 64. Set it comfortably above the proxy's own backend connection limit.
 
 Both examples above were run against a live Zeytun serving the demo, and both
 returned the demo pages over HTTPS.

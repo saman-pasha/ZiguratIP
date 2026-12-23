@@ -170,6 +170,72 @@ BEGIN
     RETURN p_id;
 END
 
+-- the same, found out and answered inside it: 1000 and how many there were where the
+-- name is taken, which is the procedure's answer; else the row is made, and the
+-- procedure goes on. p_own: a row of the caller's transaction under that name first
+PROCEDURE updatetest::apart_unless(p_id AS Long, p_name AS String, p_own AS Long)
+RETURNS Long
+REQUIRES updatetest::counters
+BEGIN
+    IF p_own == 1 BEGIN INSERT INTO updatetest::counters VALUES (p_id, p_name, 88, 0); END
+    TRANSACTION BEGIN
+        DECLARE had AS Long = 0;
+        SELECT had = had + 1 FROM updatetest::counters WHERE name == p_name;
+        IF had > 0 BEGIN RETURN had + 1000; END
+        INSERT INTO updatetest::counters VALUES (p_id, p_name, 88, 0);
+        TRANSACTION COMMIT;
+    END
+    RETURN p_id;
+END
+
+-- in a loop, which one of them ends: how many turns there were
+PROCEDURE updatetest::apart_often(p_id AS Long, p_turns AS Long)
+RETURNS Long
+REQUIRES updatetest::counters
+BEGIN CPP
+#include "typelong.hpp"
+#include "typestring.hpp"
+static Zigurat::String often(const Zigurat::Long& n) { return Zigurat::String("often " + std::to_string(n.value())); }
+END
+BEGIN
+    DECLARE turns AS Long = 0;
+    DECLARE this_one AS String = '';
+    WHILE turns < 1000000 BEGIN
+        TRANSACTION BEGIN
+            SET turns = turns + 1;
+            SET this_one = `often(turns);
+            INSERT INTO updatetest::counters VALUES (p_id + turns, this_one, 88, 0);
+            IF turns == p_turns BEGIN BREAK; END
+            TRANSACTION COMMIT;
+        END
+    END
+    RETURN turns;
+END
+
+-- a page that writes a line of its log, whatever becomes of the page
+PAGE updatetest_page
+REQUIRES updatetest::counters
+BEGIN
+PUBLIC:
+    OVERRIDE FUNCTION PAGE_LOAD() RETURNS Void
+    BEGIN
+        DECLARE seen AS String = 'the page was seen';
+        DECLARE had AS Long = 0;
+        ECHO '<p>before</p>';
+        TRANSACTION BEGIN
+            SELECT had = had + 1 FROM updatetest::counters WHERE name == seen;
+            IF had > 0 BEGIN
+                ECHO '<p>again</p>';
+                RETURN;
+            END
+            INSERT INTO updatetest::counters VALUES (8800, seen, 88, 0);
+            ECHO '<p>inside</p>';
+            TRANSACTION COMMIT;
+        END
+        ECHO '<p>after</p>';
+    END
+END
+
 -- the table truncated, and a row that an older release doubled made one, as
 -- doc/truncate.md writes it: nothing of a sound table changes
 PROCEDURE updatetest::settle()
@@ -185,6 +251,57 @@ BEGIN
     TRUNCATE updatetest::counters;
     TRANSACTION COMMIT;
     RETURN was;
+END
+
+-- a table that holds a NULL, truncated: ten rows with NULLs and ten with an empty text,
+-- all written again, and half of each deleted. A hundred for each row of the first kind
+-- that is there still, and one for each of the second
+TABLE updatetest::maybe
+BEGIN
+    COLUMN id   AS Long PRIMARY KEY;
+    COLUMN body AS String NULL;
+    COLUMN n    AS Long NULL;
+END
+
+PROCEDURE updatetest::nulls()
+RETURNS Long
+REQUIRES updatetest::maybe
+BEGIN CPP
+#include "typelong.hpp"
+#include "typestring.hpp"
+template <typename T> static Zigurat::Long kind(const T& v) { return Zigurat::Long(v.is_null() ? 100 : 1); }
+END
+BEGIN
+    DECLARE i AS Long = 0;
+    DECLARE blank AS String = '';
+    WHILE i < 10 BEGIN
+        INSERT INTO updatetest::maybe VALUES (i, NULL, NULL);
+        INSERT INTO updatetest::maybe VALUES (i + 10, blank, i);
+        SET i = i + 1;
+    END
+    TRANSACTION COMMIT;
+    UPDATE updatetest::maybe SET id = id + 100 WHERE id >= 0;
+    TRANSACTION COMMIT;
+    DELETE FROM updatetest::maybe WHERE id >= 105 AND id < 115;
+    TRANSACTION COMMIT;
+    TRUNCATE updatetest::maybe;
+    TRANSACTION COMMIT;
+    DECLARE kinds AS Long = 0;
+    DECLARE same AS Long = 0;
+    DECLARE at AS Long = 100;
+    DECLARE a_body AS String = blank;
+    DECLARE an_n AS Long = 0;
+    WHILE at < 120 BEGIN
+        DECLARE there AS Long = 0;
+        SELECT there = 1, a_body = body, an_n = n FROM updatetest::maybe WHERE id == at;
+        IF there == 1 BEGIN
+            SET kinds = kinds + `kind(a_body);
+            SET same = same + `kind(an_n);
+        END
+        SET at = at + 1;
+    END
+    IF kinds <> same BEGIN RETURN same * 1000 + kinds; END
+    RETURN kinds;
 END
 
 -- the level before the transaction's first row and after it, two digits

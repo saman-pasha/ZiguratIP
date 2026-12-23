@@ -111,6 +111,12 @@ namespace Zigurat
     if (buffer != nullptr) buffer->keep();
   }
 
+  void mapstream::stamp(std::streamoff at)
+  {
+    storebuf* buffer = buffer_of(this->rdbuf());
+    if (buffer != nullptr) buffer->stamp(at);
+  }
+
   mapstream::~mapstream()
   {
     if (this->rdbuf() != nullptr) delete this->rdbuf();

@@ -381,8 +381,14 @@ namespace Zigurat
 
     // Held open for the life of the thread. Opening per call is a syscall pair
     // on a path that RSA key generation walks thousands of times, and it is one
-    // more thing that can fail halfway through generating a key.
-    static thread_local int fd = -1;
+    // more thing that can fail halfway through generating a key. And closed with
+    // it: through 1.2.0 each thread that ended left one open
+    struct source {
+      int fd = -1;
+      ~source() { if (this->fd >= 0) ::close(this->fd); this->fd = -1; }
+    };
+    static thread_local source random;
+    int& fd = random.fd;
     if (fd < 0) {
       do { fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC); }
       while (fd < 0 && errno == EINTR);

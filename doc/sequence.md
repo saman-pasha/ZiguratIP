@@ -31,6 +31,14 @@ Sets a current available value of sequence.
 
 Returns a current available value then sets a current available value add by STEP value.
 
+A sequence belongs to no transaction: a rollback does not give a number back, and two
+transactions never draw the same one. Once the transaction that drew it has committed, no
+later server draws it either, however this one ended (1.1.0; with `MEMORY/JOURNAL: FALSE` a
+machine that stops is not covered). Until then a server that is killed may take the number
+with it, and the next one hands it out again: so do not act on a number outside the store --
+print it, send it -- before the commit. A number that was rolled back is as good as one that
+was committed, unless the disk refused to take it: a rollback has nobody to tell.
+
 ## GLOBAL BACK() RETURNS Long
 
 Returns a current available value then sets a current available value subtract by STEP value.

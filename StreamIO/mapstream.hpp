@@ -38,6 +38,7 @@ namespace Zigurat
     bool make_room(std::streamsize) override;
     bool keeps_order() const override;
     void keep() override;
+    void stamp(std::streamoff at) override;
 
     virtual ~mapstream();
   };

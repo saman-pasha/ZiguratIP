@@ -38,8 +38,35 @@ namespace Zigurat
     return (std::size_t)rl.rlim_cur;
   }
 
+  bool mapbuf::take_blocks(int fd, std::streamsize from, std::streamsize to)
+  {
+    if (from >= to) return true;
+    struct rlimit most;
+    if (::getrlimit(RLIMIT_FSIZE, &most) == 0 && most.rlim_cur != RLIM_INFINITY && (rlim_t)to > most.rlim_cur) {
+      errno = EFBIG;
+      return false;
+    }
+#if defined(__linux__)
+    int e = 0;
+    do {
+      e = (::fallocate(fd, FALLOC_FL_KEEP_SIZE, (off_t)from, (off_t)(to - from)) == 0) ? 0 : errno;
+    } while (e == EINTR);
+    if (e == ENOSPC || e == EDQUOT || e == EFBIG || e == EIO) { errno = e; return false; }
+#elif defined(__APPLE__)
+    fstore_t f;
+    std::memset(&f, 0, sizeof f);
+    f.fst_flags = F_ALLOCATEALL;
+    f.fst_posmode = F_PEOFPOSMODE;
+    f.fst_length = (off_t)(to - from);
+    if (::fcntl(fd, F_PREALLOCATE, &f) != 0 && errno == ENOSPC) return false;
+#else
+    (void)fd;
+#endif
+    return true;
+  }
+
   mapbuf::mapbuf()
-    : _fd(-1), _base(nullptr), _capacity(0), _size(0), _file(0), _pos(0), _writable(false)
+    : _fd(-1), _base(nullptr), _capacity(0), _size(0), _file(0), _pos(0), _blocks(0), _refused(0), _writable(false)
   {
   }
 
@@ -74,6 +101,8 @@ namespace Zigurat
     this->_size = (std::streamsize)st.st_size;
     this->_file = this->_size;
     this->_pos = 0;
+    this->_blocks = this->_size;
+    this->_refused = 0;
 
     if (!this->reserve((std::size_t)this->_size)) {
       const int e = errno;
@@ -233,7 +262,11 @@ namespace Zigurat
   bool mapbuf::make_room(std::streamsize length)
   {
     if (!this->_writable || this->_fd < 0 || length < 0) return false;
-    return this->reserve((std::size_t)length);
+    if (!this->reserve((std::size_t)length)) return false;
+    if (length <= this->_blocks) return true;
+    if (!take_blocks(this->_fd, this->_blocks, length)) return false;
+    this->_blocks = length;
+    return true;
   }
 
   // THE FILE IS MADE LONG ENOUGH, A CHUNK AT A TIME, AND NOTHING ELSE HERE
@@ -248,9 +281,13 @@ namespace Zigurat
     if (length <= this->_size) return true;
     if ((std::size_t)length > this->_capacity && !this->reserve((std::size_t)length)) return false;
     if (length > this->_file) {
-      const std::streamsize want =
+      // a chunk, or as much as is needed where a chunk is more than the file may have
+      std::streamsize want =
         (std::streamsize)((((std::size_t)length + CHUNK - 1) / CHUNK) * CHUNK);
-      if (::ftruncate(this->_fd, (off_t)want) != 0) return false;
+      if (::ftruncate(this->_fd, (off_t)want) != 0) {
+        want = length;
+        if (::ftruncate(this->_fd, (off_t)want) != 0) return false;
+      }
       this->_file = want;
     }
     this->_size = length;
@@ -268,6 +305,8 @@ namespace Zigurat
     if (this->_file <= this->_size) return true;
     if (::ftruncate(this->_fd, (off_t)this->_size) != 0) return false;
     this->_file = this->_size;
+    // the blocks taken past it went with it
+    if (this->_blocks > this->_size) this->_blocks = this->_size;
     return true;
   }
 
@@ -282,11 +321,12 @@ namespace Zigurat
     if (this->_fd < 0) return false;
     if (!this->_writable) return true;
     // what is made durable is a file exactly as long as its writes
-    if (!this->shrink()) return false;
-    bool ok = true;
-    if (this->_base != nullptr && this->_size > 0)
-      ok = (::msync(this->_base, page_round((std::size_t)this->_size), MS_SYNC) == 0);
-    return (::fsync(this->_fd) == 0) && ok;
+    if (this->_refused == 0 && !this->shrink()) this->_refused = errno;
+    if (this->_refused == 0 && this->_base != nullptr && this->_size > 0
+        && ::msync(this->_base, page_round((std::size_t)this->_size), MS_SYNC) != 0) this->_refused = errno;
+    if (this->_refused == 0 && ::fsync(this->_fd) != 0) this->_refused = errno;
+    if (this->_refused != 0) { errno = this->_refused; return false; }
+    return true;
   }
 
   mapbuf::pos_type mapbuf::seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode)
@@ -340,7 +380,10 @@ namespace Zigurat
   std::streamsize mapbuf::xsputn(const char* s, std::streamsize n)
   {
     if (this->_fd < 0 || !this->_writable || n <= 0) return 0;
-    if (this->_pos + n > this->_size && !this->grow(this->_pos + n)) return 0;
+    if (this->_pos + n > this->_size && !this->grow(this->_pos + n)) {
+      if (this->_refused == 0) this->_refused = (errno != 0) ? errno : EIO;
+      return 0;
+    }
     std::memcpy(this->_base + this->_pos, s, (std::size_t)n);
     this->_pos += n;
     return n;
@@ -370,7 +413,10 @@ namespace Zigurat
   {
     if (traits_type::eq_int_type(c, traits_type::eof())) return traits_type::not_eof(c);
     if (this->_fd < 0 || !this->_writable) return traits_type::eof();
-    if (this->_pos + 1 > this->_size && !this->grow(this->_pos + 1)) return traits_type::eof();
+    if (this->_pos + 1 > this->_size && !this->grow(this->_pos + 1)) {
+      if (this->_refused == 0) this->_refused = (errno != 0) ? errno : EIO;
+      return traits_type::eof();
+    }
     this->_base[this->_pos++] = traits_type::to_char_type(c);
     return c;
   }

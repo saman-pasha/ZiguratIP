@@ -298,16 +298,18 @@ take it and filter.
 
 ## Durability
 
-### No write-ahead log
+### A log, and what it still does not do
 
-**The fsync half of this is done.** `binarystream::sync_to_disk` is a no-op for
+**A log is there since 1.1.0** (`MVCCS-cicili/README.md`, "A machine that stops"), and
+this is how the commit stood before it, as it still does with `MEMORY/JOURNAL: FALSE`.
+`binarystream::sync_to_disk` is a no-op for
 every stream that is not a file; `filestream` keeps a second descriptor on the
 same path and calls `fsync` on it. `Memory::_sync` flushes both files and pushes
 them to the disk **data before hexmap** -- the hexmap is what says a record is
 there and in what state, the data is the record, and a hexmap that lands first
 describes a record that may not have.
 
-`commit_transaction` now syncs three times, in the order that makes the sequence
+`commit_transaction` syncs three times there, in the order that makes the sequence
 recoverable: the intention (`_write_transaction` at `commit_time`), then the
 control blocks it licenses, then the retirement of the intention. A crash
 anywhere in the middle leaves `_initialize` reading the same transaction record
@@ -318,7 +320,7 @@ whole new version elsewhere and flipping the control block that adopts it, which
 is shadow paging and needs no log to recover -- but only if the writes land in
 the order they were made, and `flush()` alone gives no such promise.
 
-**A log is there since 1.1.0**, with its replay and its checkpoint: a `kill -9`
+With the log a commit is one sync, and there is a replay and a checkpoint: a `kill -9`
 between any two writes is survivable since 1.0.6 (`MVCCS-cicili/README.md`, "A
 writer killed in the middle of a write"), and a machine that stops leaves what a
 kill leaves (the same file, "A machine that stops"). What is still missing is an
@@ -481,7 +483,7 @@ format both engines would have to agree on.
 ### Every seek is a syscall -- not any more
 
 The two store streams were `std::filebuf`s, and a filebuf discards its
-buffer on every seek. `StreamIO/mapstream` maps the files instead
+buffer on every seek (as the one that took its place in 1.2.1 does). `StreamIO/mapstream` maps the files instead
 (`MEMORY/STORE_IO: MAP`, the default); the engine is untouched. What is
 left of the item: a store an embedding application opens as filestreams
 still pays it, and a platform without `mmap` runs `FILE`.
@@ -519,8 +521,9 @@ assert would insert one row at the next ordinal).
 
 `commit_pointer` and `stamp_successor` still `load_control` /
 `dump_control` each staged pointer, but over the mapped store that is
-memory: the 7000-row commit went from 0.25 s to 0.008. The three
-`sync_disk`s remain, and they are the whole cost of a transaction per row.
+memory: the 7000-row commit went from 0.25 s to 0.008. Its syncs remained,
+and they are the whole cost of a transaction per row: one since 1.1.0, the
+journal's.
 
 ### The page cursor's other fixed buffer
 

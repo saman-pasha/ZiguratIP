@@ -12,12 +12,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <set>
 #include <string>
+#include <sys/mman.h>
 #include <thread>
+#include <sys/wait.h>
+#include <time.h>
 #include <tuple>
 #include <unistd.h>
 #include <vector>
@@ -32,6 +37,7 @@ static Memory* g_m;
 static uint8_t A_KEY[20] = { 12,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,41 }, B_KEY[20] = { 13,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,41 };
 static uint8_t KEYS[4][20] = { { 13,5,7 }, { 14,5,7 }, { 15,5,7 }, { 16,5,7 } };
 static BTreeIndex AI, AV, BI, BN;
+static int FRESH = 0;                            // indexes a store said it met for the first time
 struct Row : public BaseTable {
   int64_t id = 0, name = 0, val = 0;
   int64_t pack_size () override { return 24; }
@@ -48,9 +54,9 @@ struct B : public Row {
   void map (void*) override { bt_map(&BI, id, pointer.address); bt_map(&BN, name, pointer.address); }
   void unmap (void*) override { bt_unmap(&BI, id, pointer.address); bt_unmap(&BN, name, pointer.address); }
 };
-static void attach (BTreeIndex* x, const char* n, const uint8_t* table, uint8_t* key, int64_t cat, int64_t uniq) {
+static void attach (BTreeIndex* x, const char* n, const uint8_t* table, uint8_t* key, int64_t cat, int64_t uniq, int64_t levels = 1, uint8_t* dep = nullptr) {
   x->m = g_m; x->name = n; x->hash_key = intern_key(key); x->table_key = table; x->catalogue_id = cat; x->is_unique = uniq; x->branching_factor = 9;
-  x->min_degree = 8; x->max_degree = 16; x->root_address = -1; x->record_pointer = pointer_null(); x->levels = 1; x->is_dependent = 0; x->dep_hash_key = nullptr; bt_select_record(x);
+  x->min_degree = 8; x->max_degree = 16; x->root_address = -1; x->record_pointer = pointer_null(); x->levels = levels; x->is_dependent = 0; x->dep_hash_key = dep ? intern_key(dep) : nullptr; FRESH += bt_select_record(x);
 }
 static void open_store (bool fresh) {
   const std::ios_base::openmode mode = std::ios::in | std::ios::out | (fresh ? std::ios::trunc : (std::ios_base::openmode)0);
@@ -105,6 +111,12 @@ int main (int argc, char** argv) {
 }
 #else
 
+// the machine's clock, some seconds off
+static std::atomic<long> OFF{ 0 };
+extern "C" int clock_gettime (clockid_t which, struct timespec* t) noexcept {
+  static auto to = (int (*) (clockid_t, struct timespec*))dlsym(RTLD_NEXT, "clock_gettime");
+  const int e = to(which, t); if (which == CLOCK_REALTIME) t->tv_sec += OFF; return e;
+}
 static int failures = 0;
 static void check (const std::string& what, long got, long want) {
   if (got == want) printf("ok   %-92s %ld\n", what.c_str(), got); else { printf("FAIL %-92s got %ld want %ld\n", what.c_str(), got, want); failures++; }
@@ -191,6 +203,27 @@ static void lived_with () {
   });
 }
 
+// a row's two versions that one UPDATE meets each time, and a TRUNCATE after each: the
+// versions between are gone, and which of the two was the later one before is known all
+// the same, whichever of them has the higher address by then
+static void by_one_update () {
+  long wrong = 0, above = 0, below = 0; std::string said;
+  for (int times = 0; times < 14; times++) for (int alone = 0; alone < 3; alone++) over("-b", [&] {
+    // the first of the two updated once by itself, and the later one from then on
+    const int64_t later = alone == 1 ? 3 : 1003;
+    if (alone) { begin_transaction(g_m); trunc_a(); commit_transaction(g_m); begin_transaction(g_m); by<A>(&AI, 3, [&] (A& r) { if (r.name != later) return true; A n = r; n.pointer = pointer_null(); n.val = 40; online_update(g_m, A_KEY, &r, &n); return true; }); commit_transaction(g_m); }
+    for (int i = 0; i < times; i++) {
+      begin_transaction(g_m); if (i % 3 == 2) insert<A>(1000 + i, 1, 1); set<A>(&AI, 3, 0, 100 + i); commit_transaction(g_m);
+      begin_transaction(g_m); trunc_a(); if (i % 5 == 4) rollback_transaction(g_m); else commit_transaction(g_m); }
+    int64_t at[2] = { 0, 0 }; begin_transaction(g_m); by<A>(&AI, 3, [&] (A& r) { at[r.name == later] = r.pointer.address; return true; }); commit_transaction(g_m); if (times) (at[1] > at[0] ? above : below)++;
+    begin_transaction(g_m); engine_settle_forks(1); trunc_a(); commit_transaction(g_m);
+    long left = 0; for (auto& k : seen<A>()) if (std::get<0>(k) == 3) left += std::get<1>(k) == later ? 1 : 100;
+    if (left != 1 || astray() != 0) { wrong++; said += std::to_string(times) + "/" + std::to_string(alone) + " "; }
+  });
+  if (wrong) printf("     at %s\n", said.c_str());
+  check("2. both updated at once and truncated, up to 13 times: another than the later one kept", wrong, 0); check("     (it had the higher address in some, and the lower in some)", above > 2 && below > 2, 1);
+}
+
 static void settled () {
   over("-s", [] {
     const Rows a = seen<A>(), b = seen<B>();
@@ -218,7 +251,7 @@ static void in_hand () {
     std::atomic<bool> has{ false }, go{ false };
     std::thread t([&] { begin_transaction(g_m); by<A>(&AI, 1, [] (A& r) { if (r.name != 1) return true; A n = r; n.pointer = pointer_null(); n.val = 111; online_update(g_m, A_KEY, &r, &n); return true; }); has = true; while (!go) usleep(1000); commit_transaction(g_m); });
     while (!has) usleep(1000);
-    begin_transaction(g_m); engine_settle_forks(1); trunc_a(); check("4. one fork in another session's hands", found(), "5 row(s) stand in 11 versions, made by a release before 1.0.9 for two sessions that updated one row at once; 5 deleted. engine_settle_forks(1) before a TRUNCATE keeps of each the one committed last"); commit_transaction(g_m);
+    begin_transaction(g_m); engine_settle_forks(1); trunc_a(); check("4. one fork in another session's hands", found(), "5 row(s) stand in 11 versions, made by a release before 1.0.9; 5 deleted, and 1 not: another transaction has one of the row's versions in hand, and the next TRUNCATE may do it"); commit_transaction(g_m);
     go = true; t.join(); Rows want = SETTLED; want.erase(Key(1, 1001, 10)); want.insert(Key(1, 1001, 10)); want.insert(Key(1, 1, 111)); check("     is left, with what that session wrote", low(seen<A>()) == want, 1); check("     and each index with its table", astray(), 0);
     begin_transaction(g_m); engine_settle_forks(1); trunc_a(); commit_transaction(g_m); want.erase(Key(1, 1001, 10)); check("     and settled the next time, that write the last", low(seen<A>()) == want, 1); check("     and each index with its table", astray(), 0);
   });
@@ -263,7 +296,124 @@ static void healthy () {
   unlink(HEX.c_str()); unlink(DAT.c_str());
 }
 
-static const struct { const char* name; void (*run) (); } SECTIONS[] = { { "told", told }, { "lived", lived_with }, { "settled", settled }, { "in-hand", in_hand }, { "healthy", healthy } };
+// in a process of its own, killed at its end
+static int in_a_process (const std::function<int ()>& f) { fflush(stdout); pid_t p = fork(); if (p == 0) { int e = 9; try { apart([&] { e = f(); }); } catch (const std::exception& x) { printf("     threw: %s\n", x.what()); } fflush(stdout); _exit(e); } int st; waitpid(p, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : 99; }
+static double seconds () { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
+
+static void clocks () {
+  // the machine's clock five minutes back, between two processes: the store's goes on
+  const std::string b = "/tmp/mvccs-fork-" + std::to_string(getpid()) + "-k"; HEX = b + "-hexmap.bin"; DAT = b + "-data.bin";
+  OFF = 300; check("7. (a machine whose clock is five minutes ahead, killed)", in_a_process([] { open_store(true); begin_transaction(g_m); for (int i = 0; i < 40; i++) insert<A>(i, i, 1); commit_transaction(g_m); begin_transaction(g_m); for (int i = 0; i < 20; i++) set<A>(&AI, i, 0, 2); commit_transaction(g_m); begin_transaction(g_m); trunc_a(); commit_transaction(g_m); return 0; }), 0);
+  OFF = 0; check("7. the next one sees what it committed", in_a_process([] { open_store(false); return (int)seen<A>().size(); }), 40);
+  check("     and so does the one after that, which nobody committed to between", in_a_process([] { open_store(false); return (int)seen<A>().size(); }), 40);
+  check("7. it updates them, and does not wait for the machine", in_a_process([] { open_store(false); const double t = seconds(); long n = 0; begin_transaction(g_m); by<A>(&AI, 3, [&] (A& r) { A u = r; u.pointer = pointer_null(); u.val = 3; online_update(g_m, A_KEY, &r, &u); n++; return true; }); commit_transaction(g_m); return n != 1 ? 1 : seconds() - t > 2 ? 2 : 0; }), 0);
+  // the places the first one freed are given to other rows, and those are updated
+  check("7. and takes no two of its rows for one", in_a_process([] {
+    open_store(false); int64_t next = 100; long said = 0;
+    for (int c = 0; c < 6; c++) { begin_transaction(g_m); for (int i = 0; i < 12; i++) insert<A>(next++, 0, 1); commit_transaction(g_m); begin_transaction(g_m); for (int64_t i = 100; i < next; i++) set<A>(&AI, i, 0, 10 + c); commit_transaction(g_m); begin_transaction(g_m); engine_settle_forks(1); trunc_a(); said += found() != ""; commit_transaction(g_m); }
+    return said ? 1 : seen<A>().size() != 40 + 72 ? 2 : astray() ? 3 : 0; }), 0);
+  // set back under a process
+  check("7. set back under a process: its commits go on, and are seen", in_a_process([] { open_store(false); begin_transaction(g_m); insert<A>(5000, 1, 1); commit_transaction(g_m); OFF = -3600; const double t = seconds(); for (int i = 1; i < 20; i++) { begin_transaction(g_m); insert<A>(5000 + i, 1, 1); set<A>(&AI, 5000, 0, 1 + i); commit_transaction(g_m); } long n = 0; for (auto& k : seen<A>()) n += std::get<0>(k) >= 5000 && (std::get<0>(k) != 5000 || std::get<2>(k) == 20); return n != 20 ? 1 : seconds() - t > 5 ? 2 : 0; }), 0);
+  OFF = -3600; check("     and by the next", in_a_process([] { open_store(false); return (int)(seen<A>().size() - 100); }), 32); OFF = 0;
+  unlink(HEX.c_str()); unlink(DAT.c_str());
+}
+
+// ---- 9. what the engine keeps for itself, whatever the time is, and the store's clock with it.
+// Its records are met here off the file, as a killed or an earlier process left them
+extern uint8_t TRANSACTIONS_HASHKEY[20], INDICES_HASHKEY[20];
+void records_walk (Memory*, const uint8_t*, void*, void (*) (void*, Pointer*, int, int));
+void offline_insert (Memory*, const uint8_t*, BaseTable*);
+int64_t ptr_data (const Pointer*);
+static std::vector<Pointer> kept_under (const uint8_t* key) { std::vector<Pointer> all; records_walk(g_m, key, &all, [] (void* v, Pointer* p, int, int) { ((std::vector<Pointer>*)v)->push_back(*p); }); return all; }
+static void put (int64_t at, int64_t word) { const int fd = open(DAT.c_str(), O_WRONLY); if (pwrite(fd, &word, 8, at) != 8) failures++; close(fd); }
+static int64_t word (int64_t at) { int64_t t = 0; std::ifstream d(DAT, std::ios::binary); d.seekg(at); d.read((char*)&t, 8); return t; }
+struct Raw : public BaseTable { std::vector<int64_t> is; int64_t pack_size () override { return (int64_t)is.size() * 8; } void pack (Zigurat::binarystream& io) override { for (int64_t w : is) io.write_std_long(w); } void unpack (Zigurat::binarystream&) override { } };
+static void forget_the_time () { for (const Pointer& p : kept_under(TRANSACTIONS_HASHKEY)) put(ptr_data(&p) + 8, 0); }
+static void place_apart (const char* tag) { const std::string b = "/tmp/mvccs-fork-" + std::to_string(getpid()) + tag; HEX = b + "-hexmap.bin"; DAT = b + "-data.bin"; }
+static void some (int from, int n) { begin_transaction(g_m); for (int i = 0; i < n; i++) insert<A>(from + i, i, 1); commit_transaction(g_m); }
+
+static void kept () {
+  // a store of an earlier release's, which says no time, written by a clock an hour ahead:
+  // a TRUNCATE frees places in it, nothing is committed, and the next begins from the wall
+  place_apart("-e"); OFF = 3600;
+  check("9. (a store an hour ahead, that does not say so)", in_a_process([] { open_store(true); some(0, 40); begin_transaction(g_m); for (int i = 0; i < 20; i++) set<A>(&AI, i, 0, 2); commit_transaction(g_m); forget_the_time(); return 0; }), 0);
+  OFF = 0; check("     truncated, and nothing after it", in_a_process([] { open_store(false); begin_transaction(g_m); const size_t freed = trunc_a(); commit_transaction(g_m); return (int)freed; }), 20);
+  OFF = 300; check("9. the next one takes no two of its rows for one", in_a_process([] {
+    open_store(false); begin_transaction(g_m); for (int i = 0; i < 20; i++) insert<A>(100 + i, 0, 1); commit_transaction(g_m); begin_transaction(g_m); for (int i = 0; i < 20; i++) set<A>(&AI, 100 + i, 0, 9); commit_transaction(g_m);
+    begin_transaction(g_m); engine_settle_forks(1); trunc_a(); const std::string said = found(); commit_transaction(g_m); if (said != "") printf("     said: %s\n", said.c_str()); return said != "" ? 1 : seen<A>().size() != 60 ? 2 : astray() ? 3 : 0; }), 0);
+  // an index's row in the catalogue, and a clock set back since the store was made
+  place_apart("-i"); OFF = 3600; check("9. (a store made by a clock an hour ahead, and nothing committed)", in_a_process([] { open_store(true); for (const Pointer& p : kept_under(INDICES_HASHKEY)) put(p.address + 40, word(p.address + 40) + 1); return (int)kept_under(INDICES_HASHKEY).size(); }), 4);
+  // (as an earlier release stamped them)
+  in_a_process([] { open_store(false); struct timespec t; clock_gettime(CLOCK_REALTIME, &t); for (const Pointer& p : kept_under(INDICES_HASHKEY)) put(p.address + 40, (int64_t)t.tv_sec * 1000000); return 0; });
+  OFF = 0; check("9. set back, the next one finds its indexes: rows under them", in_a_process([] { open_store(false); some(0, 30); return astray() ? 99 : (int)kept_under(INDICES_HASHKEY).size(); }), 4);
+  OFF = 7200; check("     and so does one after that hour", in_a_process([] { open_store(false); return astray() ? 99 : (int)seen<A>().size(); }), 30);
+  // the store has one twice: the first empty, the rows in the other's tree
+  OFF = 0; in_a_process([] { open_store(false); for (const Pointer& p : kept_under(INDICES_HASHKEY)) { Raw r; for (int i = 0; i < 4; i++) r.is.push_back(word(ptr_data(&p) + 8 * i)); offline_insert(g_m, INDICES_HASHKEY, &r); put(ptr_data(&p) + 24, -1); } return 0; });
+  check("9. an index the store has twice, by such a clock: one again, and said to be new", in_a_process([] { FRESH = 0; open_store(false); const int one = (int)kept_under(INDICES_HASHKEY).size(); rebuild_indexes(g_m, A_KEY, idx_a, remap<A>); rebuild_indexes(g_m, B_KEY, idx_b, remap<B>); return astray() ? 99 : FRESH * 10 + one; }), 44);
+  check("     with every row, and so from there on", in_a_process([] { FRESH = 0; open_store(false); return FRESH || astray() ? 99 : (int)seen<A>().size(); }), 30);
+  // the lock of a row that was taken back, and nobody's id under it: the record of the last
+  // commit is nobody's as well, and makes nothing of it
+  place_apart("-n"); check("9. (a commit; a row taken back, whose lock a stop has left on the disk)", in_a_process([] { open_store(true); some(1, 1); begin_transaction(g_m); A r; r.id = 2; online_insert(g_m, A_KEY, &r); put(r.pointer.address + 8, 0); return word(r.pointer.address + 8) == 0 ? 0 : 1; }), 0);
+  check("9. it is not committed by the next open", in_a_process([] { open_store(false); return (int)seen<A>().size(); }), 1);
+  // the time of the last commit stands at one place, and no other time does
+  place_apart("-o"); check("9. of ten commits' times the last one's is kept", in_a_process([] { open_store(true); for (int i = 0; i < 10; i++) some(i * 10, 1); long times = 0; int64_t last = 0, b = 0; for (const Pointer& p : kept_under(TRANSACTIONS_HASHKEY)) { const int64_t t = word(ptr_data(&p) + 8); times += t != 0; last = std::max(last, t); } begin_transaction(g_m); scan<A>([&] (A& r) { b = std::max(b, birth(r.pointer)); return true; }); commit_transaction(g_m); return times == 1 && last == b ? 0 : 1; }), 0);
+  check("     and so by the next open", in_a_process([] { open_store(false); long times = 0; for (const Pointer& p : kept_under(TRANSACTIONS_HASHKEY)) times += word(ptr_data(&p) + 8) != 0; return (int)times; }), 1);
+  // (a process killed between the two: the one before says its time still, and is freed)
+  static int64_t* const at = (int64_t*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  in_a_process([] { open_store(false); for (int i = 0; i < 3; i++) some(200 + i, 1); for (const Pointer& p : kept_under(TRANSACTIONS_HASHKEY)) if (word(ptr_data(&p) + 8) == 0) { *at = ptr_data(&p) + 8; put(*at, 1700000000000000); } return 0; });
+  check("     an earlier one that says its time still says nothing after the next", in_a_process([] { if (*at == 0 || word(*at) != 1700000000000000) return 2; open_store(false); return word(*at) == 0 ? 0 : 1; }), 0);
+  // more transactions at once than there are places to know them by
+  place_apart("-m"); check("9. a transaction there is no place for is not begun, and is told", in_a_process([] {
+    open_store(true); some(1, 1); begin_transaction(g_m); std::vector<void*> in; std::string said;
+    try { for (int i = 0; i < 20000; i++) in.push_back(engine_apart(g_m)); } catch (const std::exception& e) { said = e.what(); }
+    const size_t many = in.size(); while (!in.empty()) { engine_apart_end(g_m, in.back()); in.pop_back(); }
+    set<A>(&AI, 1, 0, 5); commit_transaction(g_m); if (many != 16383) printf("     %zu were\n", many); return said.find("too many transactions") == std::string::npos ? 1 : many != 16383 ? 2 : seen<A>() == Rows{ Key(1, 0, 5) } ? 0 : 3; }), 0);
+  for (const char* tag : { "-e", "-i", "-n", "-o", "-m" }) { place_apart(tag); unlink(HEX.c_str()); unlink(DAT.c_str()); } OFF = 0;
+}
+
+// ---- a row in very many versions, under one key of a tree. This engine makes none, so the
+// controls are written by hand: rows that say they were made from one another's old version
+static uint8_t D_KEY[20] = { 17,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,41 }, D_KEYS[3][20] = { { 18,5,7 }, { 19,5,7 }, { 21,5,7 } };
+static BTreeIndex DC, DU;
+struct D : public Row {
+  static const uint8_t* key () { return D_KEY; }
+  void map (void*) override { int64_t ks[2] = { id, name }; bt_map_multi(&DC, ks, pointer.address); bt_map(&DU, val, pointer.address); }
+  void unmap (void*) override { int64_t ks[2] = { id, name }; bt_unmap_multi(&DC, ks, pointer.address); bt_unmap(&DU, val, pointer.address); }
+};
+static void open_d (bool fresh) { open_store(fresh); begin_transaction(g_m); attach(&DC, "D_BOTH", D_KEY, D_KEYS[0], 640005, 0, 2, D_KEYS[2]); attach(&DU, "D_VAL", D_KEY, D_KEYS[1], 640006, 1); commit_transaction(g_m); }
+static void idx_d (void*) { trunc_index(&DC); trunc_index(&DU); }
+static size_t trunc_d () { return truncate_forks(g_m, D_KEY, idx_d, remap<D>, drop<D>); }
+static void many () {
+  const std::string b = "/tmp/mvccs-fork-" + std::to_string(getpid()) + "-m"; HEX = b + "-hexmap.bin"; DAT = b + "-data.bin"; const int N = 30000;
+  check("8. (a store)", in_a_process([] { open_d(true); begin_transaction(g_m); for (int i = 0; i < 5; i++) insert<D>(i, i, -1 - i); commit_transaction(g_m); for (int i = 0; i < N; i += 1000) { begin_transaction(g_m); for (int k = 0; k < 1000; k++) insert<D>(1, 1, i + k); commit_transaction(g_m); } begin_transaction(g_m); { Shim<D> s{ [&] (D& r) { D n = r; n.pointer = pointer_null(); n.val = -100; online_update(g_m, D_KEY, &r, &n); return true; } }; int64_t k[1] = { -2 }; bt_cursor_equal_multi(&DU, k, &s, &Shim<D>::call); } commit_transaction(g_m); return 0; }), 0);
+  check("8. (made one row's versions)", in_a_process([] {
+    std::vector<int64_t> all; int64_t old = -1; std::string d = contents(DAT); open_d(false); begin_transaction(g_m); int64_t kept = -1; scan<D>([&] (D& r) { if (r.val >= 0) all.push_back(r.pointer.address); if (r.val == -100) kept = r.pointer.address; return true; }); commit_transaction(g_m);
+    memcpy(&old, &d[(size_t)kept + 24], 8); std::fstream f(DAT, std::ios::in | std::ios::out | std::ios::binary); for (int64_t at : all) { f.seekp(at + 24); f.write((const char*)&old, 8); } f.close(); return all.size() == N && old > 0 ? 0 : 1; }), 0);
+  check("8. told, and settled, in no time that grows with their square", in_a_process([] {
+    open_d(false); double t = seconds(); begin_transaction(g_m); trunc_d(); const std::string a = found(); commit_transaction(g_m); const double one = seconds() - t;
+    t = seconds(); begin_transaction(g_m); engine_settle_forks(1); trunc_d(); const std::string c = found(); commit_transaction(g_m); const double two = seconds() - t;
+    begin_transaction(g_m); long n = 0; { Shim<D> s{ [&] (D& r) { n += r.val == -100 ? 1 : 1000000; return true; } }; int64_t k[2] = { 1, 1 }; bt_cursor_equal_multi(&DC, k, &s, &Shim<D>::call); } const Rows left = table<D>(); commit_transaction(g_m);
+    printf("     %d versions: %.2f s to tell, %.2f s to settle\n", N, one, two);
+    if (a.find(std::to_string(N + 1) + " versions") == std::string::npos || c.find(std::to_string(N) + " other(s) deleted") == std::string::npos) printf("     said: %s; %s\n", a.c_str(), c.c_str());
+    if (n != 1) printf("     by its key: %ld\n", n);
+    return n != 1 ? 1 : left.size() != 5 ? 2 : one + two > 10 ? 3 : 0; }), 0);
+  unlink(HEX.c_str()); unlink(DAT.c_str());
+}
+
+static void levels () {
+  // the word said where the transaction has read the rows: its own reading is in nobody's way
+  for (IsolationLevel how : { REPEATABLE_READ, SERIALIZABLE }) over("-v", [how] { begin_transaction(g_m); engine_set_isolation(how); table<A>(); engine_settle_forks(1); trunc_a(); check(std::string("9. looked at first, at ") + (how == SERIALIZABLE ? "SERIALIZABLE" : "REPEATABLE READ") + ", and settled", found(), "5 row(s) stood in 11 versions, made by a release before 1.0.9: the one committed last is kept, the 6 other(s) deleted"); commit_transaction(g_m); check("     each index with its table", astray(), 0); });
+  // where the level is the server's, whoever has the turn is done before the rows are looked at
+  over("-y", [] {
+    globals_set_default_isolation_level(SERIALIZABLE); std::atomic<bool> has{ false }, asks{ false };
+    std::thread t([&] { begin_transaction(g_m); by<A>(&AI, 8, [] (A&) { return true; }); has = true; while (!asks) usleep(1000); usleep(150000); by<A>(&AI, 1, [] (A& r) { if (r.name == 1001) online_delete(g_m, &r); return true; }); commit_transaction(g_m); });
+    while (!has) usleep(1000);
+    begin_transaction(g_m); engine_settle_forks(1); asks = true; trunc_a(); commit_transaction(g_m); t.join(); globals_set_default_isolation_level(READ_COMMITTED);
+    Rows want = SETTLED; want.erase(Key(1, 1001, 10)); want.insert(Key(1, 1, 11)); check("9. another transaction ends one version of a row first: the other stays", low(seen<A>()) == want, 1); check("     each index with its table", astray(), 0);
+  });
+}
+
+static const struct { const char* name; void (*run) (); } SECTIONS[] = { { "told", told }, { "lived", lived_with }, { "by-one", by_one_update }, { "clocks", clocks }, { "kept", kept }, { "many", many }, { "levels", levels }, { "settled", settled }, { "in-hand", in_hand }, { "healthy", healthy } };
 int main (int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0); here = argv[0]; here = here.find('/') == std::string::npos ? "." : here.substr(0, here.rfind('/')); if (const char* g = getenv("FORK_GOLDEN")) here = g;
   if (contents(here + "/golden/forked-data.bin").empty()) { printf("forks: SKIP (no golden store in this checkout)\n"); return 0; }
