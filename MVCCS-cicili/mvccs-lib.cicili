@@ -699,7 +699,6 @@
     ;; since; 0 with none: what a write at REPEATABLE READ asks (row_take)
     (member time_t first_time)
     (member IsolationLevel isolation_level)
-    (member int64_t auto_commit)
     (member TxnEntry * ctx_head)
     (member TxnEntry * ctx_tail)
     ;; its entry among the open reads while it is open at SNAPSHOT
@@ -1039,8 +1038,9 @@
     ;; Statement's, which takes them down itself. A commit inside a statement
     ;; ends the transaction and not the statement, whose view is one from its
     ;; first row to its last
-    ;; the connection's settings, not the last transaction's
-    (set (-> t auto_commit) (cast int64_t g_default_autocommit))
+    ;; the default again, not the last transaction's. Whether a call is
+    ;; committed is the connection's and not kept here: a server asks its own
+    ;; (ziguratip/loadzigurat.cpp), and the engine commits nothing by itself
     (set_isolation_level t default_isolation_level)
     ;; over, or begun afresh: its snapshot with it
     (snapshot_mark t))

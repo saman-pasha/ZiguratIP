@@ -836,7 +836,8 @@
         (begin_transaction (aof mem))
         (check "the default level reaches the transaction"
                (cast int64_t (cast int (-> tl_txn isolation_level))) 3)
-        (check "so does autocommit" (-> tl_txn auto_commit) 1)
+        (check "autocommit's default is kept for whoever serves connections"
+               (cast int64_t (globals_default_autocommit_mode)) 1)
         (globals_set_default_isolation_level READ_COMMITTED)
         (globals_set_default_autocommit_mode 0)
         (commit_transaction (aof mem))

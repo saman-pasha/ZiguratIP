@@ -614,7 +614,7 @@ static int phase_attach () {
   static char names[ATTACHERS][EACH][8];
   long refused = 0, twice = 0, lost = 0;
   auto attach_new = [&] (int t, int i) -> int {
-    for (int j = 0; j < 20; j++) keys[t][i][j] = (uint8_t)(90 + 17 * t + 41 * i + j);
+    for (int j = 0; j < 20; j++) keys[t][i][j] = (uint8_t)(90 + 17 * t + 43 * i + j);  // each its own: 41 * i gave (3, 5) the key of (0, 0), 256 on
     snprintf(names[t][i], sizeof names[t][i], "A%d%d", t, i);
     BTreeIndex* x = &xs[t][i];
     x->m = g_m; x->name = names[t][i]; x->hash_key = intern_key(keys[t][i]); x->table_key = ROW_KEY;

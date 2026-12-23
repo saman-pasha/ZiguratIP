@@ -36,7 +36,13 @@ db.commit();                    // both, or with rollback() neither
 ```
 
 `Connector::auto_commit(true)` is the alternative: the server commits after
-every `call`, so each one stands on its own and none can be rolled back.
+every `call`, so each one stands on its own and none can be rolled back. It holds
+for the connection until `auto_commit(false)` (1.0.10; it lasted for one call), and
+a call whose commit fails has failed: the client is told so where it reads the end
+of the answer. A call the connection ended in the middle of is not committed.
+
+Each of those commits ends a transaction, and the isolation level with it: a client
+that wants its calls at another level says `isolate` before each.
 
 A procedure may also commit its own work with `TRANSACTION COMMIT;`, which is
 what you want when the procedure is a unit in itself — the TRUNCATE example in

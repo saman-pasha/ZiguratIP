@@ -34,7 +34,10 @@ string; both come back as an exception rather than a silent success.
 ## AUTO_COMMIT(Bool) RETURNS Void
 
 Sets the connection auto commit option.
-If this option be true, the server calls a commit after all Remote Procedure Call.
+If this option be true, the server commits after every Remote Procedure Call, until
+the option is false or the connection closes. A call whose commit fails is a call
+that failed. Each commit ends a transaction, and with it a level `ISOLATE` asked for:
+say the level again before each call that wants one.
 
 With the shipped `TRANSACTION/MODE: NON-AUTOCOMMIT` this is off, and the
 transaction is instead the connection's: it lives as long as the connection

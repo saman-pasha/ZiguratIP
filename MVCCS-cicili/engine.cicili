@@ -178,19 +178,6 @@
     (if (!= tl_txn nil)
         (set_isolation_level tl_txn level)))
 
-  (func engine_set_autocommit ((Memory * m) (int64_t v)) (out void)
-    (stage_needs_transaction m)
-    (if (!= tl_txn nil)
-        (set (-> tl_txn auto_commit) v)))
-
-  ;; the connection's setting when one is open, the instance default
-  ;; when none is -- the pair the old `transaction.auto_commit ||
-  ;; default_autocommit_mode()' test asked for, in one answer
-  (func engine_autocommit () (out int64_t)
-    (return (? (!= tl_txn nil)
-               (-> tl_txn auto_commit)
-               (cast int64_t (globals_default_autocommit_mode)))))
-
   ;; what this thread's transaction runs at right now -- the default
   ;; when none is open, which is also what transaction_reset restores
   (func engine_isolation () (out IsolationLevel)

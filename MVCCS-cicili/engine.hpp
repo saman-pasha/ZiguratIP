@@ -244,8 +244,6 @@ size_t engine_transaction_peek (Memory * m);
 // transaction called. It never stages
 int engine_transaction_holds ();
 void engine_isolate (Memory * m, IsolationLevel level);
-void engine_set_autocommit (Memory * m, int64_t v);
-int64_t engine_autocommit ();
 IsolationLevel engine_isolation ();
 int  engine_set_lock_wait_ms (int v);   // answers the previous value
 void engine_retire_transaction (size_t transaction_id);

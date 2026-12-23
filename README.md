@@ -699,8 +699,8 @@ different language could not reimplement.
 | `call` | runs a compiled procedure |
 | `compile` | compiles Parsi source sent inline |
 | `commit` / `rollback` | ends the connection's transaction |
-| `auto_commit` | commit after every call, or not |
-| `isolate` | sets the isolation level for this connection |
+| `auto_commit` | commit after every call, or not, for as long as the connection stands |
+| `isolate` | sets the isolation level of the connection's transaction, until it ends; under `auto_commit` that is the next call |
 | `dba_pagefiles` / `dba_pointers` | the storage engine's own view of itself |
 | `dba_attach_watcher` / `dba_detach_watcher` | streams engine events to the client |
 | `close` | ends the conversation |
@@ -1053,6 +1053,12 @@ suite passes. Some things are known to be incomplete:
   table until a `TRUNCATE`. A machine that stops is another matter: a commit
   that returned is on the disk, but an index may be left in pieces with nothing
   to say so, and `TRUNCATE` puts it right (MVCCS-cicili/README.md, 1.0.6).
+- **`auto_commit(true)` holds until it is turned off (1.0.10).** Through 1.0.9 the
+  setting was the transaction's, which the commit it asked for ended: of three
+  inserts after it, one was in the table when the connection had gone. It is the
+  connection's now, and no later connection's. A call whose commit fails says so,
+  where it had said it was done and left the error to the next call; and a call its
+  client went in the middle of is not committed. `Test/run-cache-e2e.sh`.
 - **Two clients may write one row (1.0.9).** The second waits for the first, and
   then writes on the new row (`READ COMMITTED`) or is refused and may try again
   (`REPEATABLE READ`, `SNAPSHOT`, `SERIALIZABLE`). Through 1.0.8 it wrote on the
@@ -1062,10 +1068,6 @@ suite passes. Some things are known to be incomplete:
   twice; and two that wait for each other are told at once. Rows forked by an
   older release stay as they are. `Test/run-update-e2e.sh`,
   [doc/concurrency.md](doc/concurrency.md), MVCCS-cicili/README.md, 1.0.9.
-- **`auto_commit(true)` lasts for one call.** It is kept with the transaction, and
-  the commit it asks for begins another at the default: of three inserts after it,
-  one is in the table when the connection has gone. Say `commit` after each call, or
-  end the procedure with `TRANSACTION COMMIT;`.
 - **`LIBRARY/CACHE_MODE: NONE` works (1.0.8), and a new store may be met by many
   callers at once, in every mode.** Through 1.0.7 a server set to `NONE` closed an
   object as a call of it returned, with the transaction's index entries still

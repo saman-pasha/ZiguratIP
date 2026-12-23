@@ -399,7 +399,7 @@ WHERE compiler routes any non-equality over a hashed level to a scan.
 **Pass 3** rewired `ziguratip` itself: `load_memory` opens the store
 with `engine_memory_new`/`memory_open` and `globals_set_memory`, the
 binary protocol's transaction verbs ride `engine_transaction_id`,
-`engine_isolate`, `engine_set_autocommit`, `commit_transaction` and
+`engine_isolate`, `commit_transaction` and
 `rollback_transaction`, Zeytun's per-request transaction does the
 same, and the runtime canary became `mvccs_runtime_instance`. The old
 `libMVCCS` stays linked only for the server's own `class Globals`

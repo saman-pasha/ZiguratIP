@@ -9,6 +9,9 @@
 //   cache-probe reload PORT COMMAND   what cachetest::answer returns; COMMAND
 //                                     run, which compiles it again; and what it
 //                                     returns to this connection's next transaction
+//   cache-probe refused PORT FILE     a call whose commit fails, where each call
+//                                     is committed: FILE is there while it does
+//                                     (Test/refuse-commit.cpp, in the server)
 //   cache-probe up PORT SECONDS       whether anybody listens there, by then
 //
 // WHAT IS AT STAKE. A server set to NONE closes a compiled object when the
@@ -30,6 +33,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <netinet/in.h>
@@ -209,10 +213,36 @@ static int work()
     check("two connections, one's commit in the middle of the other's work", ask("cachetest::ask_first"), first);
     check("     and the other table's", ask("cachetest::ask_second"), second); }
 
+  // said once, it is the connection's until it says otherwise: the last call's
+  // row is there though the connection goes without a word
   { Caller c;
-    for (int i = 0; i < 5; i++) { c.to.auto_commit(true); c.call("cachetest::put_first", 1); }
-    first += 5; }
-  check("a commit after each call", ask("cachetest::ask_first"), first);
+    c.to.auto_commit(true);
+    for (int i = 0; i < 5; i++) c.call("cachetest::put_first", 1);
+    first += 5;
+    check("a commit after each call, asked for once", ask("cachetest::ask_first"), first);
+    c.to.rollback();
+    check("     a rollback after them has nothing to undo", ask("cachetest::ask_first"), first);
+    c.call("cachetest::put_first", 1); first++;
+    check("     nor does it end the setting", ask("cachetest::ask_first"), first);
+    check("     a call refused in the middle of them", refused(c, "cachetest::twice"), 1); }
+  check("     leaves the ones before it", ask("cachetest::ask_first"), first);
+  { Caller c;
+    c.to.auto_commit(true); c.call("cachetest::put_first", 1); first++;
+    c.to.auto_commit(false); c.call("cachetest::put_first", 1); c.to.rollback(); }
+  check("     and turned off, the next call is not committed", ask("cachetest::ask_first"), first);
+  // a client that went after a call's name: the procedure reads its parameter
+  // from a stream that has ended, and runs with nothing for it
+  { Caller c;
+    c.to.auto_commit(true); c.to.call("cachetest::put_first"); }
+  usleep(200000);
+  check("a call its client went in the middle of is not committed", ask("cachetest::ask_first"), first);
+  { std::vector<std::unique_ptr<Caller>> many;
+    for (int i = 0; i < 8; i++) {
+      { Caller c; c.to.auto_commit(true); c.call("cachetest::put_first", 1); first++; }
+      many.emplace_back(new Caller); many.back()->call("cachetest::put_first", 1);
+      if (many.size() > 2) many.erase(many.begin());
+    } }
+  check("     and no connection after it has another's setting", ask("cachetest::ask_first"), first);
 
   { Caller c;
     const long id = c.call("cachetest::put_first", 1); c.to.commit();
@@ -327,6 +357,26 @@ static int first_callers(int rounds)
   return failures ? 1 : 0;
 }
 
+// WHAT A CALL ANSWERS WHEN ITS COMMIT FAILS, under auto_commit(true): the
+// failure. The procedure had ended its answer by then, with the byte that says
+// all is well.
+static int refused_commit(const char* file)
+{
+  const long before = ask("cachetest::ask_first");
+  std::string said = "it answered";
+  { Caller c;
+    c.to.auto_commit(true);
+    c.call("cachetest::put_first", 1);
+    std::ofstream(file) << std::endl;
+    try { c.call("cachetest::put_first", 1); } catch (const std::exception& e) { said = e.what(); }
+    // the one before it is there, whatever this one said
+    unlink(file); }
+  if (said.find("refuses this commit") == std::string::npos) { std::cout << "FAIL a call whose commit failed: " << said << std::endl; failures++; }
+  else std::cout << "ok   a call whose commit failed says so" << std::endl;
+  check("     and its row is not there, the one before it is", ask("cachetest::ask_first"), before + 1);
+  return failures ? 1 : 0;
+}
+
 int main(int argc, char** argv)
 {
   if (argc < 3) return 2;
@@ -346,6 +396,7 @@ int main(int argc, char** argv)
       return 0;
     }
     if (verb == "first" && argc > 3) return first_callers(std::atoi(argv[3]));
+    if (verb == "refused" && argc > 3) return refused_commit(argv[3]);
     if (verb == "reload" && argc > 3) {
       Caller c;
       const long before = c.call("cachetest::answer");

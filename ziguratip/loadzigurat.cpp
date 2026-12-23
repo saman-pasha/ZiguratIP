@@ -41,8 +41,40 @@ IPCServer ipc_server;
 #endif
 
 
+namespace
+{
+  // THE SUCCESS A CALL HAS WRITTEN, TAKEN BACK (1.0.10). A compiled procedure
+  // ends its own answer with the byte that says it is whole, and a commit
+  // after every call comes after that byte. Nothing of an answer leaves before
+  // the server next reads (socketbuf::underflow) or its put area is full, and a
+  // full one is sent before the byte is put, so the byte is still there: it is
+  // taken off before the commit and written again after it, and the client is
+  // told of a commit that threw where it waits for the end of its answer. Left
+  // there, the call had succeeded, and the error was the next one's -- or
+  // nobody's, from a client that closed.
+  struct PutArea : public std::basic_streambuf<char>
+  {
+    static bool take_back(std::basic_streambuf<char>* buf, char last)
+    {
+      char* (std::basic_streambuf<char>::*base)() const = &PutArea::pbase;
+      char* (std::basic_streambuf<char>::*here)() const = &PutArea::pptr;
+      void (std::basic_streambuf<char>::*bump)(int) = &PutArea::pbump;
+      if (buf == nullptr || (buf->*here)() == (buf->*base)() || (buf->*here)()[-1] != last) return false;
+      (buf->*bump)(-1);
+      return true;
+    }
+  };
+}
+
 void handle_client()
 {
+  // WHETHER EVERY CALL IS COMMITTED IS THE CONNECTION'S (1.0.10), and so it is
+  // kept here, for as long as the connection is served. Through 1.0.9 it was a
+  // field of the engine's transaction, which the commit it asks for sets back
+  // to the default: `auto_commit(true)' lasted for one call, and of three
+  // inserts after it one was in the table when the client had gone.
+  bool auto_commit = globals_default_autocommit_mode() != 0;
+
   std::cout << "Transaction Opened " << engine_transaction_id(globals_memory()) << std::endl;
 
   Globals::client_stream()->write_std_size(engine_transaction_id(globals_memory()));  
@@ -67,10 +99,9 @@ void handle_client()
 	Globals::client_stream()->write_std_string(text);
 
       } else if (function == "auto_commit") {
-	bool auto_commit = Globals::client_stream()->read_std_bool();
+	auto_commit = Globals::client_stream()->read_std_bool();
 	if (Globals::trace_mode())
 	  std::cout << "function 'auto_commit' '" << auto_commit << "' " << std::endl;
-	engine_set_autocommit(globals_memory(), auto_commit ? 1 : 0);
 	Globals::client_stream()->write_std_ubyte((uint8_t)ResultType::SUCCESSFUL_DONE);
 
       } else if (function == "isolate") {
@@ -105,8 +136,16 @@ void handle_client()
 	
 	symbol();
 
-	if (engine_autocommit() != 0)
+	if (auto_commit) {
+	  // A CALL CUT SHORT IS NOT COMMITTED. The procedure reads its own
+	  // parameters, and from a client that went after its name it reads
+	  // zeros and empty strings, and runs with them.
+	  if (!Globals::client_stream()->good())
+	    throw ZiguratException(7813, "the connection ended in the middle of a call");
+	  const bool said = PutArea::take_back(Globals::client_stream()->rdbuf(), (char)ResultType::SUCCESSFUL_DONE);
 	  commit_transaction(globals_memory());
+	  if (said) Globals::client_stream()->write_std_ubyte((uint8_t)ResultType::SUCCESSFUL_DONE);
+	}
 
 	// NONE closes an object once its transaction holds nothing of it, and
 	// a cache keeps what it cached (librarypool.hpp). A call that staged a

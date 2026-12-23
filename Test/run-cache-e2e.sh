@@ -14,7 +14,9 @@
 # started again over the store it left. Then a procedure is compiled again
 # underneath it, which NONE sees at once and a cache only after a restart. And
 # last a table's first callers come all at one moment, to servers on new
-# stores: that stood 1.0.7 still for good, in any mode.
+# stores: that stood 1.0.7 still for good, in any mode. On Linux a server that
+# commits after every call is made to fail one of those commits as well, which
+# the call has to say (Test/refuse-commit.cpp).
 #
 # It has a home, a store and ports of its own, and neither needs nor disturbs a
 # server already running. Half a minute, most of it the compiler's.
@@ -34,8 +36,8 @@ fi
 export DYLD_LIBRARY_PATH="$HOME_DIR/lib:$DYLD_LIBRARY_PATH"
 export LD_LIBRARY_PATH="$HOME_DIR/lib:$LD_LIBRARY_PATH"
 
-ZPORT=2165
-HPORT=2195
+ZPORT=${ZPORT:-2165}
+HPORT=${HPORT:-2195}
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/ziguratip-cache.XXXXXX")
 LOG="$WORK/server.log"
@@ -67,6 +69,13 @@ echo "building the probe"
     "$HERE/cache-probe.cpp" \
     -lConnector -lCore -lStreamIO -lType -lSocketIO -lCryptography \
     -lEncoding -lConfiguration -lThreading -lLibrary -lCompression -lpthread
+
+REFUSE=
+if [ "$(uname)" = Linux ]; then
+  "${CXX:-c++}" -O2 -Wall -std=c++17 -shared -fPIC -I"$HOME_DIR/include" -o "$WORK/refuse.so" \
+      "$HERE/refuse-commit.cpp" -L"$HOME_DIR/lib" -lCore -ldl
+  REFUSE="$WORK/refuse.so"
+fi
 
 for port in $ZPORT $HPORT; do
   if "$PROBE" up "$port" 0; then
@@ -101,13 +110,15 @@ compile() {
 echo "compiling Test/rpc/cache.parsi"
 compile "$HERE/rpc/cache.parsi"
 
-# start <mode>: a server over whatever store there is
+# start <mode> [library]: a server over whatever store there is, the library
+# preloaded into it
 start() {
   sed -e "s/^	PORT: 2160/	PORT: $ZPORT/" \
       -e "s/^	PORT: 2190/	PORT: $HPORT/" \
       -e "s/^	CACHE_MODE: .*/	CACHE_MODE: $1/" \
       "$HOME_DIR/etc/ziguratip.conf" > "$WORK/ziguratip.conf"
-  "$HOME_DIR/bin/ziguratip" --config="$WORK/ziguratip.conf" > "$LOG" 2>&1 < /dev/null &
+  LD_PRELOAD="$2" REFUSE_COMMIT="$WORK/refuse" \
+    "$HOME_DIR/bin/ziguratip" --config="$WORK/ziguratip.conf" > "$LOG" 2>&1 < /dev/null &
   SERVER_PID=$!
   if ! "$PROBE" up "$ZPORT" 20 || ! "$PROBE" up "$HPORT" 20; then
     echo "the server did not come up:" >&2
@@ -166,6 +177,13 @@ for MODE in $MODES; do
   check "a table's first callers all at one moment, on eight new stores" "8 answered" \
         "$n $(grep -q '^ok' "$WORK/first.txt" && echo answered || echo did not)"
   stop_server
+  if [ -n "$REFUSE" ]; then
+    start "$MODE" "$REFUSE"
+    "$PROBE" refused "$ZPORT" "$WORK/refuse" > "$WORK/refused.txt" 2>&1 || STATUS=1
+    sed 's/^/  /' "$WORK/refused.txt"
+    check "     and the server goes on" "up" "$(alive)"
+    stop_server
+  fi
 done
 
 echo
