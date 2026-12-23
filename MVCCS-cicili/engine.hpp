@@ -204,6 +204,9 @@ void bt_cursor_greater_than (BTreeIndex * idx, int64_t k, void * user,
                              bool (*rcb) (void * c, Pointer * p));
 void bt_cursor_greater_than_equal (BTreeIndex * idx, int64_t k, void * user,
                                    bool (*rcb) (void * c, Pointer * p));
+// a range over an unsigned column, whose key is the number's signed twin
+void bt_cursor_unsigned (BTreeIndex * idx, int64_t k, int above, int with, void * user,
+                                   bool (*rcb) (void * c, Pointer * p));
 
 // -- the server surface ------------------------------------------------
 // What ziguratip's own bindings call: the engine-side globals a

@@ -27,10 +27,12 @@ Every data type is a key. The engine's B-tree holds one int64 per key, and
 each type folds to one:
 
 * the integral family (`Bool`, `Char`, `Byte`, `UByte`, `Short`, `UShort`,
-  `Int`, `UInt`, `Long`, `ULong`, `Timestamp`) as itself -- a `ULong` above
-  2^63 keeps equality but not order;
+  `Int`, `UInt`, `Long`, `ULong`, `Timestamp`) as itself -- a `ULong` from 2^63
+  up stands under zero in the tree, and a range over one is two walks (1.0.12);
 * `Float`, `Double` and `Real` through an order-preserving fold of the double,
-  so `<`, `<=`, `>`, `>=` over such a key are real ranges;
+  so `<`, `<=`, `>`, `>=` over such a key are real ranges. Two `Real`s that are
+  one `Double` have one key: a range hands both out and the `WHERE` tells them
+  apart, and a `UNIQUE KEY` refuses the second;
 * `String` and `Text` as a 64-bit hash of the bytes, and a `Vector` as a hash
   over its elements' folds. A hash orders nothing, so **only equality reaches
   a hashed index**: a range or `<>` over a `String`, `Text` or `Vector` key
@@ -53,3 +55,25 @@ BEGIN
     COLUMN name AS String UNIQUE KEY NOT NULL;
 END
 ```
+
+## Which key a WHERE walks
+
+The first of the terms its `AND`s join chooses. If that one compares a column with
+a value, and a key begins with that column, the key is walked; if not, the table is.
+The other terms then bind the key's other columns, in whatever order they were
+written. Of a key of several columns every one but the last can be bound by an
+equality alone, and the first must be; a level nothing binds is walked whole.
+
+```parsi
+-- INDEX KEY (region, year)
+SELECT id FROM demo::sales WHERE region == 'EU' AND year >= 2020;      -- the key, both columns
+SELECT id FROM demo::sales WHERE region == 'EU' AND id < 100;          -- the key, all of EU
+SELECT id FROM demo::sales WHERE region == 'EU' AND (year < 5 OR year > 9);  -- the same
+SELECT id FROM demo::sales WHERE id < 100 AND region == 'EU';          -- the key of id, if it has one
+SELECT id FROM demo::sales WHERE region == 'EU' OR year == 2020;       -- the table
+```
+
+Whatever is walked, the whole `WHERE` is asked of every row it hands out, so the
+choice is one of speed and never of the answer. `BETWEEN` and `LIKE` walk no key:
+written as two comparisons, a range's first one does. (Through 1.0.11 the answer did
+depend on it: README.md, "Status".)

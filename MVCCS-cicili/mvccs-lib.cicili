@@ -7344,6 +7344,48 @@
       (set ($ s low) k)
       (bt_span_rows idx (aof s) user rcb)))
 
+  ;; A RANGE OVER AN UNSIGNED COLUMN (1.0.12). Its key is the number's signed
+  ;; twin, so 2^63 and everything past it stand under zero in the tree: `u > 5'
+  ;; asked as one signed range handed out none of them, and `u < N' for such an N
+  ;; none of the small ones. Two ranges then, and ONE STATEMENT over both, or an
+  ;; UPDATE that moves its key would meet in the second what it made in the
+  ;; first. Never less than what was asked for, and it can be more: the one who
+  ;; asks compares each row again. ABOVE 1 for > and >=, WITH 1 for the two
+  ;; that take the bound in
+  (struct BTGoing
+    (member void * user)
+    (member func rcb ((void * c) (Pointer * p)) (out bool))
+    (member bool going))
+
+  (func bt_going_cb ((void * c) (Pointer * p)) (out bool)
+    (let ((BTGoing * g . #'(cast (BTGoing *) c)))
+      (set (-> g going) ((-> g rcb) (-> g user) p))
+      (return (-> g going))))
+
+  (func bt_cursor_unsigned ((BTreeIndex * idx) (int64_t k) (int above) (int with) (void * user)
+                            (func rcb ((void * c) (Pointer * p)) (out bool))) (out void)
+    (let ((BTGoing g)
+          (void * ctx . #'(cast (void *) (aof g))))
+      (set ($ g user) user)
+      (set ($ g rcb) rcb)
+      (set ($ g going) #t)
+      (letin* ((statement (Statement (-> idx m))))
+        (if (== above 1)
+            (block
+              (if (== with 1)
+                  (bt_cursor_greater_than_equal idx k ctx bt_going_cb)
+                (bt_cursor_greater_than idx k ctx bt_going_cb))
+              (if (and ($ g going) (>= k 0))
+                  (bt_cursor_less_than idx 0 ctx bt_going_cb)))
+          (block
+            (if (< k 0)
+                (bt_cursor_greater_than_equal idx 0 ctx bt_going_cb))
+            (if ($ g going)
+                (if (== with 1)
+                    (bt_cursor_less_than_equal idx k ctx bt_going_cb)
+                  (bt_cursor_less_than idx k ctx bt_going_cb)))))
+        (cast void 0))))
+
   ;; ---- the composite walks over the whole level stack ----------------
 
   ;; every row under a composite index, levels descended automatically

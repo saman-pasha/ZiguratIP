@@ -390,11 +390,12 @@ should be fixed before anything else in this file is touched.
   transaction.** Two scans in one transaction can see different states of the
   store, which is what the level means; a transaction that needs one view
   throughout is asking for `SNAPSHOT` or `REPEATABLE READ`.
-* **A statement is not shown the rows it inserts itself**, at any level (1.0.11),
-  so an `INSERT` in the list of a `SELECT` over the same table ends. A `SELECT` inside
-  that one belongs to the same statement and is not shown them either; the
-  statement after it is. At `READ UNCOMMITTED` a loop that commits as it goes does
-  meet what it has committed.
+* **A statement is not shown the rows it inserts itself**, at any level (1.0.11).
+  A `SELECT` whose list calls a function that inserts into the same table works on
+  what was there when it began, and ends. What that function reads belongs to the
+  `SELECT` it is called from and is not shown those rows either; the statement
+  after it is. At `READ UNCOMMITTED` one that commits as it goes does meet what it
+  has committed.
 * **`_offline_update` is outside MVCC.** It rewrites a row in place rather than
   writing a new version, so a reader holding an older statement sees the new
   bytes. It is for metadata that is true the moment it is written — an index's

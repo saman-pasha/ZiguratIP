@@ -1,6 +1,8 @@
 #include "nbostream.hpp"
 #include <algorithm>
+#include <cfloat>
 #include <cstdint>
+#include <cstring>
 
 
 namespace Zigurat
@@ -39,6 +41,32 @@ namespace Zigurat
       }
       return object;
     }
+
+    // AN 80-BIT NUMBER IS SWAPPED WHERE IT LIES (1.0.12). It is ten bytes in a
+    // place of sixteen, and swapped they stand at the other end of it: returned
+    // as a number, which goes through a register of ten, six of them were lost.
+    // 1.1 came over as 1.09999, and the six were whatever the register had.
+    struct octets_of_real
+    {
+      char octets[sizeof(long double)];
+      octets_of_real() : octets() { }
+      explicit octets_of_real(const long double& object) : octets()
+      {
+	std::memcpy(this->octets, &object, sizeof(long double) == 16 && LDBL_MANT_DIG == 64 ? 10 : sizeof(long double));
+	this->swap();
+      }
+      void swap()
+      {
+	if (!host_is_big_endian()) std::reverse(this->octets, this->octets + sizeof(long double));
+      }
+      long double number()
+      {
+	long double object;
+	this->swap();
+	std::memcpy(&object, this->octets, sizeof(long double));
+	return object;
+      }
+    };
   }
 
   // STD Types out
@@ -100,9 +128,9 @@ namespace Zigurat
 
   long double nbostream::read_std_real()
   {
-    long double object;
-    this->read(reinterpret_cast<char*>(&object), sizeof(long double));
-    return reorder(object);
+    octets_of_real real;
+    this->read(real.octets, sizeof real.octets);
+    return real.number();
   }
 
   size_t nbostream::read_std_size()
@@ -177,8 +205,9 @@ namespace Zigurat
 
   void nbostream::read_std_real(long double& object)
   {
-    this->read(reinterpret_cast<char*>(&object), sizeof(long double));
-    object = reorder(object);
+    octets_of_real real;
+    this->read(real.octets, sizeof real.octets);
+    object = real.number();
   }
 
   void nbostream::read_std_size(size_t& object)
@@ -250,8 +279,8 @@ namespace Zigurat
 
   void nbostream::write_std_real(long double&& object)
   {
-    const long double ordered = reorder(object);
-    this->write(reinterpret_cast<const char*>(&ordered), sizeof(long double));
+    const octets_of_real real(object);
+    this->write(real.octets, sizeof real.octets);
   }
 
   void nbostream::write_std_size(size_t&& object)
@@ -323,8 +352,8 @@ namespace Zigurat
 
   void nbostream::write_std_real(const long double& object)
   {
-    const long double ordered = reorder(object);
-    this->write(reinterpret_cast<const char*>(&ordered), sizeof(long double));
+    const octets_of_real real(object);
+    this->write(real.octets, sizeof real.octets);
   }
 
   void nbostream::write_std_size(const size_t& object)

@@ -36,6 +36,7 @@
 
 #include "engine.hpp"
 #include <string>
+#include <type_traits>
 #include <cstring>   // strlen, for the const char* key64 overload
 #include <vector>
 #include <array>
@@ -269,55 +270,86 @@ struct BTreeIndex<T, K1, Kr...> {
     }
   }
 
+  // THE KEY OF A BOUND IS THE KEY THE COLUMN WOULD HAVE (1.0.12). A bound comes
+  // as whatever the statement wrote, and the WHERE compares it as the column's
+  // type: made one, or, where only `==' has a road for it, converted to what the
+  // column holds. Through 1.0.11 it was folded as its own: `price < 5' over a
+  // Double looked for the integer 5 among keys that are folds of doubles, and
+  // handed out one row of three; `f == 0.1' over a Float looked for the double.
+  template <typename V>
+  static int64_t key (const V& v) {
+    typedef typename std::decay<V>::type bound;
+    if constexpr (std::is_convertible<const V&, K1>::value) { const K1& of_column = v; return engine_key64(of_column); }
+    else if constexpr (std::is_arithmetic<bound>::value && std::is_arithmetic<typename K1::SCT>::value)
+      return engine_key64(K1(static_cast<typename K1::SCT>(v)));
+    else return engine_key64(v);
+  }
+
   template <typename V, typename F>
   void cursor_equal (const V& v, F f) {
     if (ensure) ensure();
     if constexpr (INNER) {
-      int64_t ks[1] = { engine_key64(v) };
+      int64_t ks[1] = { key(v) };
       EngineRowShim<T, F> s{ bt.m, &f };
       bt_cursor_equal_multi(&bt, ks, &s, &EngineRowShim<T, F>::call);
     } else {
       DepShim<F> s{ &f };
-      bt_cursor_equal_dep(&bt, engine_key64(v), &s, &DepShim<F>::call);
+      bt_cursor_equal_dep(&bt, key(v), &s, &DepShim<F>::call);
     }
   }
 
-  // The range family hands rows and stays single-level, as the engine's
-  // own cursors do; the WHERE compiler routes anything else to a scan.
+  // The range family hands rows and stays single-level, as the engine's own
+  // cursors do; the WHERE compiler routes anything else to a scan. WHAT IT HANDS
+  // OUT IS ASKED THE WHOLE WHERE AGAIN, so a range here may be wider than the one
+  // that was asked for, and must be where the key says less than the column:
+  //
+  //   a REAL's key is the double next to it, and two reals can have one: the
+  //     bound's own key is in every range, and `<>' holds none back;
+  //   a ULONG's is its signed twin, whose order breaks at 2^63: two ranges.
+  static constexpr bool ROUNDED = std::is_same<K1, Zigurat::Real>::value;
+  static constexpr bool UNSIGNED = std::is_same<K1, Zigurat::ULong>::value;
+
   template <typename V, typename F>
   void cursor_not_equal (const V& v, F f) {
     if (ensure) ensure();
     static_assert(INNER, "range cursors serve the innermost level only");
+    if constexpr (ROUNDED) { cursor(f); return; }
     EngineRowShim<T, F> s{ bt.m, &f };
-    bt_cursor_not_equal(&bt, engine_key64(v), &s, &EngineRowShim<T, F>::call);
+    bt_cursor_not_equal(&bt, key(v), &s, &EngineRowShim<T, F>::call);
   }
   template <typename V, typename F>
   void cursor_less_than (const V& v, F f) {
+    if constexpr (ROUNDED) { cursor_less_than_equal(v, f); return; }
     if (ensure) ensure();
     static_assert(INNER, "range cursors serve the innermost level only");
     EngineRowShim<T, F> s{ bt.m, &f };
-    bt_cursor_less_than(&bt, engine_key64(v), &s, &EngineRowShim<T, F>::call);
+    if constexpr (UNSIGNED) bt_cursor_unsigned(&bt, key(v), 0, 0, &s, &EngineRowShim<T, F>::call);
+    else bt_cursor_less_than(&bt, key(v), &s, &EngineRowShim<T, F>::call);
   }
   template <typename V, typename F>
   void cursor_less_than_equal (const V& v, F f) {
     if (ensure) ensure();
     static_assert(INNER, "range cursors serve the innermost level only");
     EngineRowShim<T, F> s{ bt.m, &f };
-    bt_cursor_less_than_equal(&bt, engine_key64(v), &s, &EngineRowShim<T, F>::call);
+    if constexpr (UNSIGNED) bt_cursor_unsigned(&bt, key(v), 0, 1, &s, &EngineRowShim<T, F>::call);
+    else bt_cursor_less_than_equal(&bt, key(v), &s, &EngineRowShim<T, F>::call);
   }
   template <typename V, typename F>
   void cursor_greater_than (const V& v, F f) {
+    if constexpr (ROUNDED) { cursor_greater_than_equal(v, f); return; }
     if (ensure) ensure();
     static_assert(INNER, "range cursors serve the innermost level only");
     EngineRowShim<T, F> s{ bt.m, &f };
-    bt_cursor_greater_than(&bt, engine_key64(v), &s, &EngineRowShim<T, F>::call);
+    if constexpr (UNSIGNED) bt_cursor_unsigned(&bt, key(v), 1, 0, &s, &EngineRowShim<T, F>::call);
+    else bt_cursor_greater_than(&bt, key(v), &s, &EngineRowShim<T, F>::call);
   }
   template <typename V, typename F>
   void cursor_greater_than_equal (const V& v, F f) {
     if (ensure) ensure();
     static_assert(INNER, "range cursors serve the innermost level only");
     EngineRowShim<T, F> s{ bt.m, &f };
-    bt_cursor_greater_than_equal(&bt, engine_key64(v), &s, &EngineRowShim<T, F>::call);
+    if constexpr (UNSIGNED) bt_cursor_unsigned(&bt, key(v), 1, 1, &s, &EngineRowShim<T, F>::call);
+    else bt_cursor_greater_than_equal(&bt, key(v), &s, &EngineRowShim<T, F>::call);
   }
 };
 

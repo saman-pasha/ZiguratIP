@@ -1053,6 +1053,20 @@ suite passes. Some things are known to be incomplete:
   table until a `TRUNCATE`. A machine that stops is another matter: a commit
   that returned is on the disk, but an index may be left in pieces with nothing
   to say so, and `TRUNCATE` puts it right (MVCCS-cicili/README.md, 1.0.6).
+- **A `WHERE` says the same by a key and without one (1.0.12).** Through 1.0.11 it did
+  not always. An `OR` below a composite key's first column opened a walk for each of
+  its sides, and a row that both held came twice, to a `SUM` and to an `UPDATE` alike.
+  A bound was looked up as the number that was written, not as the column's: `price < 5`
+  over a `Double`'s key missed what lies between zero and five. A range over a `ULong`'s
+  key hid everything from 2^63 up, and one over a `Real`'s what differs from the bound
+  by less than a double tells. And `region == 'EU' AND id > 5 AND id < 100`, over a key
+  of (region, year), ended the compiler. Of 374 questions asked of the same rows under
+  three sets of keys and under none, 1.0.11 could not compile 119 and answered 64 of the
+  rest wrongly. `Test/run-where-e2e.sh`; which key is walked is in
+  [doc/table.md](doc/table.md).
+- **A `Real` arrives as it was sent (1.0.12).** Through 1.0.11 the wire lost six of its
+  sixteen bytes on this side of the swap, and 1.1 came over as 1.09999. The stores were
+  always whole. Both ends want the new library.
 - **A range read through an index hands out every row, whatever is written meanwhile
   (1.0.11).** Through 1.0.10 a walk of a `UNIQUE` or composite index ended early when
   the node it stood in split -- by another session's insert, or by its own statement:

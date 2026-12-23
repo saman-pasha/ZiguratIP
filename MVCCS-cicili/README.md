@@ -2289,10 +2289,23 @@ under each of three indexes, an `UPDATE` that moves its key, loops that insert, 
 wrong. It went red with each of thirteen rules taken out. What it costs: nothing that
 could be told from noise, of a whole walk, a range, a composite's and a lookup.
 
-Three things to know. A `SELECT` inside another statement's loop has the outer one's
-mark, so it is not shown what that loop inserted. A handle to a composite's lower tree
+Three things to know. A statement made from inside another's callback has the outer
+one's mark, so it is not shown what that loop inserted. A handle to a composite's lower tree
 that a `TRUNCATE` moved under stays in the old tree, which is kept whole until the
 statement is over. And `READ UNCOMMITTED` is as above.
+
+## A bound is the column's (1.0.12)
+
+What the compiler writes hands a cursor the value as the statement wrote it, and
+`engine-compat.hpp` folded it as its own type: `5` as an integer among keys that are
+folds of doubles, `0.1` as a double among a `Float`'s. `BTreeIndex::key` makes it the
+column's first, by the road the comparison itself takes. Two kinds of key say less than
+their column does, and a range over them is wider than what was asked, which is allowed,
+because the row is asked the whole `WHERE` again: two `Real`s can be one double, so the
+bound's own key is in every range; and a `ULong`'s key is its signed twin, whose order
+breaks at 2^63, so `bt_cursor_unsigned` walks two ranges, as one statement, or an
+`UPDATE` that moves its key would meet in the second what it made in the first.
+`Test/run-where-e2e.sh` asks 374 questions by keys and without.
 
 ## Build and run
 

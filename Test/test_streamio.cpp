@@ -4,8 +4,10 @@
 #include "bufferstream.hpp"
 #include "filestream.hpp"
 #include "mapstream.hpp"
+#include "nbostream.hpp"
 #include <cstdio>
 #include <cstring>
+#include <sstream>
 
 using namespace Zigurat;
 
@@ -352,6 +354,9 @@ ZTEST(StreamIO, mapstream_reader_sees_a_writers_growth)
   writer.seekp(0, std::ios_base::end);
   writer.write_std_long((int64_t)2);
   ZCHECK_EQ(reader.read_std_long(), (int64_t)2);
+  // the file is a chunk ahead of what is written until the writer syncs
+  // (mapbuf.hpp), and what it has written after that
+  writer.sync_to_disk();
   ZCHECK_EQ((long)reader.length(), 16L);
   reader.close();
   writer.close();
@@ -383,4 +388,44 @@ ZTEST(StreamIO, binarystream_fill_n)
   bufferstream stream;
   stream.fill_n(5, 'x');
   ZCHECK_STR(stream.string(), "xxxxx");
+}
+
+
+// ---------------------------------------------------------------------------
+// nbostream: what the wire carries, most significant octet first. An 80-bit
+// number is ten bytes in a place of sixteen, and swapped through a register it
+// lost six: 1.1 arrived as 1.09999 (1.0.12).
+// ---------------------------------------------------------------------------
+
+ZTEST(StreamIO, nbostream_gives_back_every_number_it_was_given)
+{
+  std::stringbuf octets;
+  nbostream wire(&octets);
+  long wrong = 0;
+  for (int i = -40; i <= 40; i++) {
+    const long double real = (long double)i / 7 + 3e-19L;
+    const double narrow = (double)i / 7;
+    const float narrower = (float)i / 7;
+    long double real_back = 0; double narrow_back = 0; float narrower_back = 0; int64_t whole_back = 0;
+    wire.write_std_real(real); wire.write_std_real((long double)real * 3); wire.write_std_double(narrow); wire.write_std_float(narrower);
+    wire.write_std_long((int64_t)i * 1000000007);
+    wire.read_std_real(real_back); if (real_back != real) wrong++;
+    if (wire.read_std_real() != real * 3) wrong++;
+    wire.read_std_double(narrow_back); if (narrow_back != narrow) wrong++;
+    wire.read_std_float(narrower_back); if (narrower_back != narrower) wrong++;
+    wire.read_std_long(whole_back); if (whole_back != (int64_t)i * 1000000007) wrong++;
+  }
+  ZCHECK_EQ(wrong, 0L);
+  ZCHECK(wire.good());
+}
+
+ZTEST(StreamIO, nbostream_sends_nothing_but_the_number)
+{
+  // the six bytes of its place that are not the number's are nought, and not
+  // what the memory held
+  std::stringbuf first, second;
+  { nbostream wire(&first); wire.write_std_real(1.5L); }
+  { nbostream wire(&second); const long double other = -7.25e99L; wire.write_std_real(other); wire.write_std_real(1.5L); }
+  ZCHECK_EQ((long)first.str().size(), (long)sizeof(long double));
+  ZCHECK(second.str().substr(sizeof(long double)) == first.str());
 }
