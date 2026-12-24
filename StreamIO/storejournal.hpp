@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <ios>
 #include <memory>
 #include <string>
 #include <sys/types.h>

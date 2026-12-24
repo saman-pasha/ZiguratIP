@@ -1078,6 +1078,9 @@ suite passes. Some things are known to be incomplete:
   files grew, or that was copied sparse, ended the next one with a bus error. A start that
   finds no room for what the files lack is refused, by name; and a row refused for want of
   room says `No space left on device`, where it blamed the address space.
+- **It builds on a Mac again (1.2.4).** `StreamIO/storejournal.hpp`, new with the journal in
+  1.1.0, named `std::streamsize` and did not include `<ios>`, which GNU's library brought
+  along and Apple's does not: every build with libc++ from 1.1.0 to 1.2.3 stopped there.
 - **Random bytes come from the kernel's own call (1.2.2).** 1.2.1 closed a thread's
   `/dev/urandom` as the thread ended, for which the C library wants 32 bytes at the first
   use, and a process that had none left was ended by it. No file is held open now.
